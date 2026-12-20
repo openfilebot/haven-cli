@@ -1,11 +1,12 @@
 """Single source of truth for the Filecoin upload size limit (plan item 6).
 
 The binding limit is ``MAX_UPLOAD_SIZE`` (and the encryption / CAR / safety
-overhead factors) in ``js-services/synapse-wrapper.ts``. The wrapper rejects
-a file when its *projected encrypted + CAR* size exceeds that constant
-(``calculateProjectedSize`` / ``validateFileSize``). Uploading is slow
-(2–15 min), so we must refuse oversize files at ingest — before download
-bandwidth and encrypt time are spent — using the exact same numbers.
+overhead factors) in ``js-services/synapse-wrapper.ts``. The cap is
+per-piece: when a file's *projected encrypted + CAR* size exceeds that
+constant (``calculateProjectedSize`` / ``validateFileSize``), the upload
+step stores it as a Flexible Byte Layout tree of leaf pieces under one
+root CID instead of rejecting it (``fbl_required`` below). Both sides
+must keep using the exact same numbers.
 
 To avoid maintaining two copies of the constants, Python derives the
 maximum *plaintext* file size by parsing the wrapper's ``const``
@@ -72,6 +73,18 @@ def projected_size(plaintext_size: int, encryption_enabled: bool = True) -> int:
     projected = math.ceil(projected * c["CAR_OVERHEAD_FACTOR"])
     projected = math.ceil(projected * c["SAFETY_MARGIN"])
     return int(projected)
+
+
+def fbl_required(plaintext_size: int, encryption_enabled: bool = True) -> bool:
+    """True when a file cannot fit one piece and must use the FBL layout.
+
+    The per-piece cap has not moved: a file whose projected size exceeds
+    ``MAX_UPLOAD_SIZE`` is laid out as a Flexible Byte Layout tree of
+    per-leaf pieces under one root CID (``haven_cli.services.fbl``)
+    instead of being rejected. This predicate is the single gate both
+    ingest and the upload step consult.
+    """
+    return projected_size(plaintext_size, encryption_enabled) > max_upload_size()
 
 
 def max_plaintext_size(encryption_enabled: bool = True) -> int:

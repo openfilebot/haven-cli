@@ -652,6 +652,15 @@ def _build_payload(context: PipelineContext) -> dict[str, Any]:
             if video_metadata and video_metadata.file_size:
                 payload["size"] = video_metadata.file_size
 
+    # FBL multi-piece layout adds no payload keys (ARKIV_FORMAT 2.0.0
+    # stays untouched): for gated records the ``piece`` locator above
+    # already points at the manifest piece, for clear records ``fcid``
+    # is the FBL root, and the ordered leaf->piece index rides inside
+    # the manifest CAR on Filecoin — readers rebuild it from the root +
+    # manifest (see haven_cli.services.fbl.leaf_pieces_from_manifest).
+    # Putting the index here would cost ~240 bytes per leaf on-chain,
+    # forever, per record.
+
     # VLM analysis reference (primary VLM archival method).
     if context.upload_result and context.upload_result.vlm_json_cid:
         payload["vlm"] = context.upload_result.vlm_json_cid

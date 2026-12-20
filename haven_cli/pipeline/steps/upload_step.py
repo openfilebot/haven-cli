@@ -684,6 +684,9 @@ class UploadStep(ConditionalStep):
                 filecoin_service_provider=upload_result.get("filecoin_service_provider"),
                 encryption_metadata=context.encryption_metadata,
                 vlm_json_cid=None,
+                layout=upload_result.get("layout"),
+                leaf_pieces=upload_result.get("leaf_pieces"),
+                manifest_piece_cid=upload_result.get("manifest_piece_cid"),
             )
             context.upload_result = result
             await self._update_database(video_path, result)
@@ -1233,6 +1236,106 @@ class UploadStep(ConditionalStep):
                 combined_failed_providers)
         return merged
 
+    async def _upload_fbl(
+        self,
+        file_to_upload: str,
+        upload_params: Dict[str, Any],
+        upload_metadata: Dict[str, Any],
+    ):
+        """Slice oversize stored bytes into leaf pieces under one FBL root.
+
+        Encrypt-then-slice: *file_to_upload* is already the final stored
+        bytes (FEE ciphertext when encryption is on), so leaves are
+        slices of that blob and FBL lengths are stored-byte lengths.
+        Each leaf is uploaded through the unchanged single-piece
+        ``synapse.upload`` path (leaves are 8,323,072 bytes, under the
+        32 MiB single-block threshold, so the wrapper's root CID for a
+        leaf is exactly the raw CID the FBL tree must link to — verified
+        locally against the leaf hash before the piece is trusted).
+        The FBL blocks are then packed into a manifest CAR and uploaded
+        as one more piece. Returns ``(manifest_js_result, leaf_pieces,
+        root_cid_str)``; the caller verifies the manifest result with
+        the normal FOC checks and overrides the root CID.
+        """
+        import hashlib
+        import shutil
+        import tempfile
+
+        from haven_aol.fbl import encode_root, plan_leaves
+
+        from haven_cli.services.fbl import (
+            build_manifest_car,
+            cid_bytes_to_str,
+            cid_str_to_bytes,
+        )
+        from haven_cli.services.piece_cid import require_piece_cid
+
+        file_size = os.path.getsize(file_to_upload)
+        spans = plan_leaves(file_size)
+        tmpdir = tempfile.mkdtemp(prefix="haven-fbl-")
+        leaf_pieces: List[Dict[str, Any]] = []
+        try:
+            with open(file_to_upload, "rb") as src:
+                for index, (_offset, length) in enumerate(spans):
+                    leaf_path = os.path.join(tmpdir, f"leaf-{index:06d}.bin")
+                    digest = hashlib.sha256()
+                    remaining = length
+                    with open(leaf_path, "wb") as dst:
+                        while remaining > 0:
+                            chunk = src.read(min(1 << 20, remaining))
+                            if not chunk:
+                                raise RuntimeError(
+                                    f"FBL slice hit EOF at leaf {index} "
+                                    f"({length - remaining}/{length} bytes)"
+                                )
+                            digest.update(chunk)
+                            dst.write(chunk)
+                            remaining -= len(chunk)
+                    leaf_cid = cid_bytes_to_str(b"\x01\x55\x12\x20" + digest.digest())
+                    params = dict(upload_params)
+                    params["filePath"] = leaf_path
+                    params["metadata"] = upload_metadata
+                    res = await self._js_call_with_retry(
+                        "synapse.upload", params, timeout=6000.0, max_retries=1)
+                    got_cid = str((res or {}).get("cid") or "")
+                    if got_cid != leaf_cid:
+                        raise RuntimeError(
+                            f"FBL leaf {index}: wrapper root CID {got_cid} "
+                            f"!= raw leaf CID {leaf_cid}; refusing piece"
+                        )
+                    piece = require_piece_cid(
+                        str((res or {}).get("pieceCid") or (res or {}).get("dealId") or ""),
+                        context=f"FBL leaf {index} upload",
+                    )
+                    leaf_pieces.append(
+                        {"cid": leaf_cid, "piece": piece, "length": length})
+                    logger.info(
+                        "FBL leaf %s/%s uploaded: %s -> %s",
+                        index + 1, len(spans), leaf_cid, piece,
+                    )
+
+            root_bytes, blocks = encode_root(
+                [(p["length"], cid_str_to_bytes(p["cid"])) for p in leaf_pieces])
+            manifest_path = os.path.join(tmpdir, "manifest.car")
+            Path(manifest_path).write_bytes(
+                build_manifest_car(root_bytes, blocks, leaf_pieces))
+            params = dict(upload_params)
+            params["filePath"] = manifest_path
+            params["metadata"] = upload_metadata
+            manifest_result = await self._js_call_with_retry(
+                "synapse.upload", params, timeout=6000.0, max_retries=1)
+
+            # Every leaf must be retrievable, not just the manifest.
+            for entry in leaf_pieces:
+                await self._js_call_with_retry(
+                    "synapse.verifyPieceRetrieval",
+                    {"pieceCid": entry["piece"]},
+                    timeout=600.0, max_retries=1,
+                )
+            return manifest_result, leaf_pieces, cid_bytes_to_str(root_bytes)
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
     async def _upload_to_filecoin(
         self,
         video_path: str,
@@ -1348,10 +1451,36 @@ class UploadStep(ConditionalStep):
                 upload_params["excludeProviderIds"] = sorted(exclude_ids)
 
         batch_count = max(1, int(config.get("synapse_upload_batches", 3) or 3))
-        try:
+
+        # FBL multi-piece path: a file whose stored bytes cannot fit one
+        # piece is sliced into leaves, each uploaded as its own piece,
+        # with one FBL root CID over all of them (haven-aol PLAN.md §7).
+        # Files at or under the cap keep the single-piece path above and
+        # below bit-for-bit. Top-up replication is skipped here because
+        # every leaf upload already requested the target copy count.
+        from haven_cli.services.fbl import fbl_required_for_size
+
+        use_fbl = fbl_required_for_size(os.path.getsize(file_to_upload))
+        fbl_leaf_pieces: Optional[List[Dict[str, Any]]] = None
+        fbl_root_cid: Optional[str] = None
+        if use_fbl:
+            logger.info(
+                "FBL layout for oversize file %s (%s bytes): slicing into leaf pieces",
+                file_to_upload, os.path.getsize(file_to_upload),
+            )
+            try:
+                result, fbl_leaf_pieces, fbl_root_cid = await self._upload_fbl(
+                    file_to_upload, upload_params, upload_metadata)
+            except Exception as e:
+                logger.error(f"Filecoin FBL upload failed: {e}")
+                if store is not None and not self._is_insufficient_balance_error(e):
+                    await self._record_failed_providers(store, initial_provider_ids)
+                raise RuntimeError(f"Upload to Filecoin failed: {e}") from e
+        else:
+          try:
             result = await self._initial_upload(
                 upload_params, initial_provider_ids, batch_count)
-        except Exception as e:
+          except Exception as e:
             logger.error(f"Filecoin upload failed: {e}")
             # The initial batch produced no committed copy. Record the
             # providers we tried as failures so a failed run still teaches
@@ -1361,7 +1490,7 @@ class UploadStep(ConditionalStep):
                 await self._record_failed_providers(store, initial_provider_ids)
             raise RuntimeError(f"Upload to Filecoin failed: {e}") from e
 
-        if target_copies > 1 and store is not None:
+        if target_copies > 1 and store is not None and not use_fbl:
             non_public_ids = set(getattr(self, "_non_public_provider_ids", set()))
             for raw in result.get("nonPublicProviders") or []:
                 try:
@@ -1415,7 +1544,7 @@ class UploadStep(ConditionalStep):
         # Committed identity, captured before any retrievability wait so
         # a not-yet-retrievable verdict can park it in the sink.
         sink_result: Dict[str, Any] = {
-            "root_cid": foc.ipfs_cid,
+            "root_cid": fbl_root_cid or foc.ipfs_cid,
             "piece_cid": foc.piece_cid,
             "filecoin_data_set_id": foc.data_set_id,
             "filecoin_uploaded_at": datetime.now(timezone.utc).isoformat(),
@@ -1446,7 +1575,7 @@ class UploadStep(ConditionalStep):
             logger.info("Waiting for FOC retrievability confirmation...")
             try:
                 status_params: Dict[str, Any] = {
-                    "cid": result["cid"],
+                    "cid": fbl_root_cid or result["cid"],
                     "pieceCid": foc.piece_cid,
                 }
                 if foc.catalog_owner:
@@ -1521,9 +1650,15 @@ class UploadStep(ConditionalStep):
         uploaded_at = datetime.now(timezone.utc)
 
         return {
-            "root_cid": foc.ipfs_cid,
+            "root_cid": fbl_root_cid or foc.ipfs_cid,
             "piece_cid": foc.piece_cid,
             "deal_id": foc.piece_cid,
+            # FBL only: layout tag + ordered leaf index. ``piece_cid``
+            # above is the manifest piece; readers resolve the root CID
+            # through ``leaf_pieces`` (see cli/download.py).
+            "layout": "fbl-v1" if use_fbl else None,
+            "leaf_pieces": fbl_leaf_pieces,
+            "manifest_piece_cid": foc.piece_cid if use_fbl else None,
             "transaction_hash": result.get("txHash", ""),
             "filecoin_data_set_id": foc.data_set_id,
             "filecoin_uploaded_at": uploaded_at.isoformat(),
@@ -1843,6 +1978,12 @@ class UploadStep(ConditionalStep):
                     # Include vlm_json_cid if available
                     if result.vlm_json_cid:
                         update_kwargs["vlm_json_cid"] = result.vlm_json_cid
+                    # FBL index: layout tag + ordered leaf pieces, so a
+                    # reader can resolve the root CID without Arkiv.
+                    if result.layout:
+                        update_kwargs["filecoin_layout"] = result.layout
+                    if result.leaf_pieces:
+                        update_kwargs["filecoin_pieces"] = result.leaf_pieces
                     
                     repo.update(video, **update_kwargs)
                     logger.info(

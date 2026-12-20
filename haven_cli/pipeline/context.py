@@ -154,6 +154,12 @@ class UploadResult:
     encryption_metadata: Optional[EncryptionMetadata] = None
     vlm_json_cid: Optional[str] = None  # CID of the uploaded VLM AI.json file
     cid_hash: Optional[str] = None  # SHA256 hash of root_cid for deduplication
+    # FBL multi-piece layout (layout == "fbl-v1"): root_cid is the FBL
+    # root, piece_cid is the manifest piece, and leaf_pieces is the
+    # ordered [{cid, piece, length}] index a reader resolves leaves by.
+    layout: Optional[str] = None
+    leaf_pieces: Optional[list] = None
+    manifest_piece_cid: Optional[str] = None
 
 
 @dataclass

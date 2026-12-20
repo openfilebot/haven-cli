@@ -182,6 +182,15 @@ test('SynapseWrapper.validateFileSize validates file sizes', () => {
   const tooSmallResult = wrapper.validateFileSize(100, false);
   assert.equal(tooSmallResult.valid, false);
   assert.equal(tooSmallResult.reason, 'TOO_SMALL');
+
+  // Over the per-piece cap: not rejected, flagged for the FBL
+  // multi-piece layout instead of TOO_LARGE / "compress or split".
+  const bigResult = wrapper.validateFileSize(2 * 1024 * 1024 * 1024, false);
+  assert.equal(bigResult.valid, true);
+  assert.equal(bigResult.fblRequired, true);
+  const bigEncrypted = wrapper.validateFileSize(2 * 1024 * 1024 * 1024, true);
+  assert.equal(bigEncrypted.valid, true);
+  assert.equal(bigEncrypted.fblRequired, true);
 });
 
 test('SynapseWrapper throws when not connected', async () => {

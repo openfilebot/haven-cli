@@ -239,6 +239,10 @@ export interface FilecoinSizeValidationResult {
   projectedSize: number;
   maxAllowed: number;
   encryptionEnabled: boolean;
+  /** True when the file exceeds one piece and must use the FBL
+   *  multi-piece layout (handled by the Python upload step, which
+   *  slices into leaf pieces and calls back per leaf). */
+  fblRequired?: boolean;
   errorMessage?: string;
   userMessage?: string;
 }
@@ -797,36 +801,21 @@ class SynapseWrapperImpl implements SynapseWrapper {
     // Calculate projected size after encryption and CAR creation
     const projectedSize = this.calculateProjectedSize(fileSize, encryptionEnabled);
     
-    // Check against maximum upload size
+    // The cap is per-piece, not per-file: a file whose projected size
+    // exceeds one piece is not rejected — it is stored as a Flexible
+    // Byte Layout tree of leaf pieces under one root CID. The Python
+    // upload step does the slicing and calls back per leaf (each leaf
+    // well under this cap); flag it here so direct callers know a
+    // single-piece upload of the whole file is the wrong shape.
     if (projectedSize > MAX_UPLOAD_SIZE) {
-      const maxOriginalSize = this.getMaxFileSize(encryptionEnabled);
-      
-      let errorMessage: string;
-      let userMessage: string;
-      let reason: SizeValidationReason;
-      
-      if (encryptionEnabled) {
-        errorMessage = `File size (${fileSize} bytes) would exceed ${MAX_UPLOAD_SIZE} bytes limit after encryption. ` +
-          `Projected size: ${projectedSize} bytes. ` +
-          `Maximum allowed with encryption: ${maxOriginalSize} bytes.`;
-        userMessage = `File would exceed upload limit after encryption. Try disabling encryption or compressing the file.`;
-        reason = 'ENCRYPTION_WOULD_EXCEED';
-      } else {
-        errorMessage = `File size (${fileSize} bytes) exceeds maximum upload size of ${maxOriginalSize} bytes. ` +
-          `Projected CAR size: ${projectedSize} bytes.`;
-        userMessage = `File exceeds maximum upload size. Please compress or split the file.`;
-        reason = 'TOO_LARGE';
-      }
-      
       return {
-        valid: false,
-        reason,
+        valid: true,
+        reason: null,
         originalSize: fileSize,
         projectedSize,
-        maxAllowed: maxOriginalSize,
+        maxAllowed: this.getMaxFileSize(encryptionEnabled),
         encryptionEnabled,
-        errorMessage,
-        userMessage,
+        fblRequired: true,
       };
     }
 
@@ -1039,6 +1028,17 @@ class SynapseWrapperImpl implements SynapseWrapper {
     const sizeValidation = this.validateFileSize(fileSize, uploadParams.encryptionEnabled ?? false);
     if (!sizeValidation.valid) {
       throw new Error(sizeValidation.errorMessage || 'File size validation failed');
+    }
+    if (sizeValidation.fblRequired) {
+      // Single-piece upload cannot carry this file. The pipeline's
+      // upload step slices oversize files into FBL leaf pieces and
+      // calls this method once per leaf; a whole-file call here is a
+      // programming error, not a user-facing size rejection.
+      throw new Error(
+        `File (${fileSize} bytes) exceeds the per-piece limit and requires the ` +
+        'FBL multi-piece layout (layout: "fbl-v1"); upload it via the haven-cli ' +
+        'pipeline upload step, which slices it into leaf pieces.'
+      );
     }
 
     // Report initial progress

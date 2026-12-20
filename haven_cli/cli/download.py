@@ -112,6 +112,161 @@ def _resolve_piece_cid_from_arkiv_entity(
         return None, None, False
 
 
+def _fbl_manifest_piece_from_payload(payload: dict) -> Optional[str]:
+    """Manifest piece for an FBL root, from an Arkiv payload.
+
+    The payload carries no FBL fields (ARKIV_FORMAT 2.0.0 is unchanged):
+    for gated records the existing ``piece`` locator already points at
+    the manifest piece. Clear records carry only ``fcid``, so an
+    Arkiv-only clear FBL root has no manifest locator — it resolves
+    through the local DB instead. Whether the piece really is a
+    manifest is proven by its index block after fetching, never assumed
+    from the payload.
+    """
+    if not isinstance(payload, dict):
+        return None
+    piece = str(payload.get("piece") or "").strip()
+    return piece if piece.startswith("bafkzcib") else None
+
+
+def _resolve_fbl_index_from_local_db(
+    cid: str,
+) -> Optional[tuple[str, list[dict[str, Any]]]]:
+    """Best-effort FBL index lookup for *cid* in the local DB."""
+    if not cid or cid.startswith("bafkzcib"):
+        return None
+    try:
+        from haven_cli.database.connection import get_db_session
+        from haven_cli.database.models import Video
+        from haven_cli.database.repositories import VideoRepository
+
+        with get_db_session() as session:
+            video = VideoRepository(session).get_by_cid(cid)
+            if video is None:
+                video = (
+                    session.query(Video)
+                    .filter(Video.arkiv_entity_key == cid)
+                    .order_by(Video.created_at.desc())
+                    .first()
+                )
+            if (
+                video is not None
+                and getattr(video, "filecoin_layout", None) == "fbl-v1"
+                and video.piece_cid
+                and video.filecoin_pieces
+            ):
+                return str(video.piece_cid), [dict(p) for p in video.filecoin_pieces]
+    except Exception:
+        pass
+    return None
+
+
+def _resolve_fbl_manifest_piece_from_arkiv_entity(
+    entity_key: str,
+    rpc_url: str,
+) -> Optional[str]:
+    """Best-effort manifest-piece lookup from an Arkiv entity's payload."""
+    try:
+        row = arkiv_get_entity(rpc_url, entity_key)
+        if row is None:
+            return None
+        payload = arkiv_row_payload(row)
+        if not payload:
+            return None
+        return _fbl_manifest_piece_from_payload(payload)
+    except Exception:
+        return None
+
+
+async def _fetch_piece_bytes(piece_cid: str, timeout: float) -> bytes:
+    """Download one piece via Synapse and return its unwrapped bytes.
+
+    This is the ``fetchBlock`` adapter the FBL reader needs: the JS
+    wrapper's download streams a whole piece to a file path, so we
+    download to a temp file and unwrap its CARv1 envelope. Whole-piece
+    fetch is the portable contract — no sub-piece Range support is
+    assumed (plan §3.3).
+    """
+    from haven_cli.crypto import extract_car_file as _extract
+
+    fd, tmp_name = tempfile.mkstemp(prefix="haven-piece-", suffix=".car")
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        await js_call(
+            JSRuntimeMethods.SYNAPSE_DOWNLOAD,
+            {
+                "cid": piece_cid,
+                "pieceCid": piece_cid,
+                "outputPath": str(tmp_path),
+                "timeoutMs": int(timeout * 1000),
+            },
+            max_retries=3,
+            timeout=timeout + 60.0,
+        )
+        _extract(tmp_path, tmp_path)
+        return tmp_path.read_bytes()
+    finally:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+
+
+class _AsyncPieceFetcher:
+    """Sync ``fetch_piece_bytes`` facade over the async JS bridge.
+
+    ``FblReader`` calls its fetch callback synchronously, while Synapse
+    downloads are async. The reader therefore runs in a worker thread
+    (``run_in_executor``) and each fetch is bounced back onto the event
+    loop that owns the JS bridge. Only pieces the reader actually
+    requests are downloaded, so range decryption stays seekable.
+    """
+
+    def __init__(self, timeout: float) -> None:
+        self._loop = asyncio.get_running_loop()
+        self._timeout = timeout
+        self._cache: dict[str, bytes] = {}
+
+    def fetch(self, piece_cid: str) -> bytes:
+        if piece_cid not in self._cache:
+            future = asyncio.run_coroutine_threadsafe(
+                _fetch_piece_bytes(piece_cid, self._timeout), self._loop
+            )
+            self._cache[piece_cid] = future.result()
+        return self._cache[piece_cid]
+
+
+async def _build_fbl_source(
+    root_cid: str,
+    manifest_piece: str,
+    leaf_pieces: Optional[list[dict[str, Any]]],
+    timeout: float,
+):
+    """Build an ``FblPieceSource`` (FEE RangeSource) for an FBL root CID.
+
+    Returns None when the fetched piece is not an FBL manifest (no
+    piece-index block), so the caller falls back to the legacy path.
+    When *leaf_pieces* is None the index is rebuilt from the manifest
+    itself — root + FBL blocks + index block are all it needs.
+    """
+    from haven_cli.services.fbl import (
+        FblPieceSource,
+        leaf_pieces_from_manifest,
+        parse_manifest_car,
+    )
+
+    manifest_bytes = await _fetch_piece_bytes(manifest_piece, timeout)
+    manifest_blocks = parse_manifest_car(manifest_bytes)
+    if leaf_pieces is None:
+        leaf_pieces = leaf_pieces_from_manifest(root_cid, manifest_blocks)
+        if leaf_pieces is None:
+            return None
+    fetcher = _AsyncPieceFetcher(timeout)
+    fetcher._cache[manifest_piece] = manifest_bytes
+    return FblPieceSource(root_cid, manifest_blocks, leaf_pieces, fetcher.fetch)
+
+
 def _normalize_gate_for_fee(
     metadata: EncryptionMetadata,
     *,
@@ -408,6 +563,107 @@ def download(
                     progress.update(
                         task, description="Fetching from Filecoin...", advance=10
                     )
+
+                    # FBL multi-piece roots: resolve the root CID to its
+                    # manifest + ordered leaf pieces (local DB first,
+                    # then the Arkiv entity's existing ``piece`` locator,
+                    # which for FBL uploads is the manifest piece), then
+                    # either range-decrypt straight from the pieces
+                    # (seekable: only covering leaves are fetched) or
+                    # assemble the stored bytes leaf-by-leaf. The Arkiv
+                    # payload carries no FBL fields; the manifest's own
+                    # index block proves the layout after fetching. A
+                    # dag-cbor root is only the cheap candidate check.
+                    from haven_cli.services.fbl import is_fbl_root_candidate
+
+                    fbl_index = _resolve_fbl_index_from_local_db(cid)
+                    arkiv_manifest_piece: Optional[str] = None
+                    if (
+                        fbl_index is None
+                        and entity_key
+                        and is_fbl_root_candidate(cid)
+                    ):
+                        arkiv_manifest_piece = (
+                            _resolve_fbl_manifest_piece_from_arkiv_entity(
+                                entity_key, arkiv_rpc_url
+                            )
+                        )
+                    source = None
+                    leaf_pieces: list[dict[str, Any]] = []
+                    if fbl_index is not None or arkiv_manifest_piece:
+                        manifest_piece = (
+                            fbl_index[0] if fbl_index is not None
+                            else arkiv_manifest_piece
+                        )
+                        progress.update(
+                            task, description="Fetching FBL manifest...", advance=10
+                        )
+                        try:
+                            source = await _build_fbl_source(
+                                cid,
+                                manifest_piece,
+                                fbl_index[1] if fbl_index is not None else None,
+                                timeout,
+                            )
+                        except Exception:
+                            source = None  # not an FBL manifest: legacy path
+                        if source is not None:
+                            leaf_pieces = source.leaf_pieces
+                    if source is not None:
+                        if decrypt and offset is not None:
+                            assert length is not None
+                            metadata = await _resolve_encryption_metadata(
+                                input_path=output,
+                                cid=cid,
+                                entity_key=entity_key,
+                                metadata_file=metadata_file,
+                                arkiv_rpc_url=arkiv_rpc_url,
+                            )
+                            if not metadata:
+                                raise ValueError(
+                                    f"No encryption metadata found for CID {cid}"
+                                )
+                            gate = _normalize_gate_for_fee(metadata, fallback_cid=cid)
+                            loop = asyncio.get_running_loop()
+                            data = await loop.run_in_executor(
+                                None,
+                                lambda: decrypt_range(
+                                    source, offset, length, metadata=gate
+                                ),
+                            )
+                            output.write_bytes(data)
+                        else:
+                            # Assemble stored bytes leaf-by-leaf; each
+                            # leaf's actual length is checked against
+                            # the tree by the reader on a final pass.
+                            with output.open("wb") as out_fh:
+                                for entry in leaf_pieces:
+                                    leaf_bytes = await _fetch_piece_bytes(
+                                        str(entry["piece"]), timeout
+                                    )
+                                    declared = int(entry.get("length") or 0)
+                                    if declared and len(leaf_bytes) != declared:
+                                        raise ValueError(
+                                            f"FBL leaf {entry.get('cid')}: "
+                                            f"fetched {len(leaf_bytes)} bytes, "
+                                            f"declared {declared}"
+                                        )
+                                    out_fh.write(leaf_bytes)
+                            if decrypt:
+                                await _decrypt_file(
+                                    output, output, cid,
+                                    entity_key=entity_key,
+                                    metadata_file=metadata_file,
+                                    arkiv_rpc_url=arkiv_rpc_url,
+                                )
+                        progress.update(task, advance=90)
+                        console.print(f"[green]✓[/green] Download complete: {output}")
+                        file_size = output.stat().st_size if output.exists() else 0
+                        if file_size > 0:
+                            console.print(
+                                f"[dim]File size: {_format_file_size(file_size)}[/dim]"
+                            )
+                        return
 
                     piece_cid: Optional[str] = (
                         cid if cid.startswith("bafkzcib") else _resolve_piece_cid_from_local_db(cid)

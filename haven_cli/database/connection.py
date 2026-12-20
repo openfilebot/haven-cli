@@ -362,6 +362,8 @@ def _apply_inplace_migrations(engine: Engine) -> None:
             "CREATE INDEX IF NOT EXISTS ix_videos_original_hash "
             "ON videos(original_hash)",
         ),
+        ("videos", "filecoin_layout TEXT", None),
+        ("videos", "filecoin_pieces JSON", None),
     ]
 
     with engine.begin() as conn:

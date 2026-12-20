@@ -1,10 +1,11 @@
 """Tests for plan item 6 — the real Filecoin upload size gate.
 
 The binding limit is MAX_UPLOAD_SIZE (~1 GiB) in synapse-wrapper.ts,
-enforced on *projected encrypted+CAR* size. These tests pin:
+enforced per piece on *projected encrypted+CAR* size. These tests pin:
   * Python derives the exact same constants from the TS wrapper.
-  * max_plaintext_size() is the largest size that still fits the cap.
-  * IngestStep rejects an oversize file at ingest with the limit named.
+  * max_plaintext_size() is the largest size that still fits one piece.
+  * Oversize files are NOT refused at ingest any more: they use the
+    FBL multi-piece layout at upload (fbl_required names the boundary).
 """
 
 import logging
@@ -12,6 +13,7 @@ import logging
 import pytest
 
 from haven_cli.pipeline.upload_limits import (
+    fbl_required,
     max_plaintext_size,
     max_upload_size,
     projected_size,
@@ -33,14 +35,19 @@ class TestSharedConstants:
     def test_no_encryption_allows_larger_plaintext(self):
         assert max_plaintext_size(False) > max_plaintext_size(True)
 
+    def test_fbl_required_boundary(self):
+        m = max_plaintext_size(True)
+        assert fbl_required(m, True) is False
+        assert fbl_required(m + 1, True) is True
+
 
 class TestIngestSizeGate:
     @pytest.mark.asyncio
-    async def test_oversize_file_rejected_at_ingest(self, tmp_path, caplog):
+    async def test_oversize_file_not_rejected_at_ingest(self, tmp_path):
+        """Oversize files pass ingest now; upload uses the FBL layout."""
         from unittest.mock import AsyncMock, MagicMock, patch
 
         from haven_cli.pipeline.context import PipelineContext
-        from haven_cli.pipeline.results import StepStatus
         from haven_cli.pipeline.steps.ingest_step import IngestStep
 
         big = tmp_path / "big.mp4"
@@ -58,15 +65,19 @@ class TestIngestSizeGate:
         ), patch.object(step, "_calculate_phash", new_callable=AsyncMock,
                         return_value="phash"), \
            patch.object(step, "_check_duplicate", new_callable=AsyncMock,
-                        return_value=False):
-            with caplog.at_level(logging.ERROR):
-                result = await step.process(context)
+                        return_value=False), \
+           patch.object(step, "_save_to_database", new_callable=AsyncMock,
+                        return_value=1), \
+           patch(
+               "haven_cli.pipeline.steps.ingest_step.hash_file_sha256_with_progress",
+               return_value="a" * 64,
+           ), \
+           patch.object(step, "_check_original_hash_dedup",
+                        new_callable=AsyncMock, return_value=None):
+            result = await step.process(context)
 
-        assert result.status == StepStatus.FAILED
-        assert "FILE_TOO_LARGE" in str(result.error) or "too large" in caplog.text.lower()
-        assert "MAX_UPLOAD_SIZE" in caplog.text
-        # Must be rejected before any DB writes / dedup hashing.
-        assert context.video_id is None
+        assert "FILE_TOO_LARGE" not in str(result.error or "")
+        assert context.get_step_data("ingest", "layout") == "fbl-v1"
 
     @pytest.mark.asyncio
     async def test_just_under_limit_passes_size_gate(self, tmp_path):

@@ -73,6 +73,11 @@ class Video(Base):
     # Filecoin storage
     cid: Mapped[Optional[str]] = mapped_column(String, nullable=True, index=True)
     piece_cid: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    # FBL multi-piece layout: "fbl-v1" when cid is an FBL root over many
+    # pieces (piece_cid then holds the manifest piece), plus the ordered
+    # [{cid, piece, length}] leaf index. Null for single-piece uploads.
+    filecoin_layout: Mapped[Optional[str]] = mapped_column(String, nullable=True)
+    filecoin_pieces: Mapped[Optional[List[Dict[str, Any]]]] = mapped_column(JSON, nullable=True)
     filecoin_data_set_id: Mapped[Optional[str]] = mapped_column(String, nullable=True)
     filecoin_uploaded_at: Mapped[Optional[datetime]] = mapped_column(DateTime, nullable=True)
     
@@ -176,6 +181,8 @@ class Video(Base):
             "creator_handle": self.creator_handle,
             "cid": self.cid,
             "piece_cid": self.piece_cid,
+            "filecoin_layout": self.filecoin_layout,
+            "filecoin_pieces": self.filecoin_pieces,
             "filecoin_data_set_id": self.filecoin_data_set_id,
             "filecoin_uploaded_at": (
                 self.filecoin_uploaded_at.isoformat() 

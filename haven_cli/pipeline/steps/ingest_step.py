@@ -113,42 +113,25 @@ class IngestStep(PipelineStep):
             file_size = video_path.stat().st_size
 
             # -----------------------------------------------------------
-            # Size gate (plan item 6 / replaces B12). The Synapse SDK hard
-            # cap is MAX_UPLOAD_SIZE (~1 GiB) on the *projected encrypted +
-            # CAR* size, enforced in js-services/synapse-wrapper.ts. Refuse
-            # oversize files HERE, at ingest, before spending download
-            # bandwidth / encrypt time / a 2–15 min upload that would fail.
-            # One source of truth: upload_limits derives the exact same
-            # numbers from the wrapper's constants.
+            # Size gate. The Synapse SDK cap is per-piece
+            # (MAX_UPLOAD_SIZE, ~1 GiB on the projected encrypted + CAR
+            # size), not per-file: oversize files are no longer refused
+            # here — the upload step lays them out as a Flexible Byte
+            # Layout tree of leaf pieces under one root CID
+            # (upload_limits.fbl_required is the shared predicate).
             # -----------------------------------------------------------
-            from haven_cli.pipeline.upload_limits import (
-                max_plaintext_size,
-                max_upload_size,
-                projected_size,
-            )
+            from haven_cli.pipeline.upload_limits import fbl_required
 
             encryption_enabled = bool(
                 context.options.get("encrypt", True)
             )
-            max_plain = max_plaintext_size(encryption_enabled)
-            if file_size > max_plain:
-                reason = (
-                    f"File is too large for Filecoin upload: "
-                    f"{file_size} bytes (plaintext) > {max_plain} bytes "
-                    f"max (MAX_UPLOAD_SIZE={max_upload_size()} bytes; "
-                    f"projected encrypted+CAR size would be "
-                    f"{projected_size(file_size, encryption_enabled)} bytes). "
-                    f"Refusing at ingest before download/encrypt/upload."
+            if fbl_required(file_size, encryption_enabled):
+                logger.info(
+                    "File exceeds single-piece cap; upload will use "
+                    "FBL multi-piece layout: %s bytes — %s",
+                    file_size, video_path,
                 )
-                logger.error("Ingest size gate: %s — %s", reason, video_path)
-                return StepResult.fail(
-                    self.name,
-                    StepError.permanent(
-                        code="FILE_TOO_LARGE",
-                        message=reason,
-                        path=str(video_path),
-                    ),
-                )
+                context.set_step_data(self.name, "layout", "fbl-v1")
 
             if generic_kind is not None:
                 # Generic files have no frames or streams: skip ffprobe and

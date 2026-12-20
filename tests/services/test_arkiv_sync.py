@@ -244,6 +244,51 @@ class TestBuildPayloadGoldStandard:
         assert "piece" not in payload
         assert "piece_cid" not in payload
 
+    def test_fbl_upload_adds_no_payload_keys(self):
+        """FBL must not grow the on-chain payload or extend ARKIV_FORMAT.
+
+        The gated ``piece`` already locates the manifest piece and the
+        clear ``fcid`` is the FBL root; the leaf->piece index lives in
+        the manifest CAR on Filecoin, not in the Arkiv record.
+        """
+        leaf_pieces = [
+            {"cid": "bafkleaf0", "piece": TEST_PIECE_CID, "length": 8_323_072},
+            {"cid": "bafkleaf1", "piece": TEST_PIECE_CID, "length": 8_323_072},
+        ]
+        clear = PipelineContext(
+            source_path=Path("/tmp/test.mp4"),
+            upload_result=UploadResult(
+                video_path="/tmp/test.mp4",
+                root_cid="bafybeifblroot",
+                piece_cid=TEST_PIECE_CID,
+                layout="fbl-v1",
+                leaf_pieces=leaf_pieces,
+                manifest_piece_cid=TEST_PIECE_CID,
+            ),
+        )
+        payload = _build_payload(clear)
+        assert payload["fcid"] == "bafybeifblroot"
+        for key in ("layout", "leaf_pieces", "pieces", "manifest_piece", "piece"):
+            assert key not in payload
+
+        gated = PipelineContext(
+            source_path=Path("/tmp/test.mp4"),
+            encryption_metadata=_content_encryption_metadata(),
+            upload_result=UploadResult(
+                video_path="/tmp/test.mp4",
+                root_cid="bafybeifblroot",
+                piece_cid=TEST_PIECE_CID,
+                layout="fbl-v1",
+                leaf_pieces=leaf_pieces,
+                manifest_piece_cid=TEST_PIECE_CID,
+            ),
+        )
+        gated_payload = _build_payload(gated)
+        # The one existing locator now points at the manifest piece.
+        assert gated_payload["piece"] == TEST_PIECE_CID
+        for key in ("layout", "leaf_pieces", "pieces", "manifest_piece", "fcid"):
+            assert key not in gated_payload
+
     def test_is_encrypted_field_name(self):
         """Ensure gate presence (not is_encrypted) marks encrypted records."""
         context = PipelineContext(

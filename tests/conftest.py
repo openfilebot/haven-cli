@@ -31,8 +31,14 @@ sys.modules['sklearn.metrics'] = MagicMock()
 #      haven-cli-main/                  → parents[1] (haven-cli-main)
 #      <repo root>/packages/python/src  → parents[2] / "packages/python/src"
 _REPO_ROOT = Path(__file__).resolve().parents[2]
-_SDK_SRC = _REPO_ROOT / "packages" / "python" / "src"
-if _SDK_SRC.is_dir() and str(_SDK_SRC) not in sys.path:
-    # Insert at index 0 so an in-tree SDK shadows any older installed
-    # ``haven-aol`` wheel — tests must verify the in-tree v3 surface.
-    sys.path.insert(0, str(_SDK_SRC))
+_SDK_CANDIDATES = [
+    _REPO_ROOT / "packages" / "python" / "src",
+    # Sibling checkout layout: <workspace>/haven-cli + <workspace>/haven-aol.
+    Path(__file__).resolve().parents[1].parent / "haven-aol" / "packages" / "python" / "src",
+]
+for _SDK_SRC in _SDK_CANDIDATES:
+    if _SDK_SRC.is_dir() and str(_SDK_SRC) not in sys.path:
+        # Insert at index 0 so an in-tree SDK shadows any older installed
+        # ``haven-aol`` wheel — tests must verify the in-tree v3 surface.
+        sys.path.insert(0, str(_SDK_SRC))
+        break
