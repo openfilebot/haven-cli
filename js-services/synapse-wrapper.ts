@@ -435,10 +435,24 @@ async function carCreateOptions(logger: Logger): Promise<CreateCarOptions> {
   return { logger: logger as never, ...(tempDir ? { tempDir } : {}) };
 }
 
+/**
+ * Source label stamped on every data set Haven creates, so Haven data
+ * sets are findable on-chain across user wallets without a backend.
+ * The caller's `source` replaces filecoin-pin's default `filecoin-pin`
+ * label, so this must be set from the first upload: data sets created
+ * under the default label are not reused once the label changes.
+ */
+export const HAVEN_DATA_SET_SOURCE = 'haven';
+export const HAVEN_DATA_SET_METADATA: Record<string, string> = {
+  source: HAVEN_DATA_SET_SOURCE,
+};
+
 export interface ExistingDataSetInfo {
   dataSetId: bigint;
   providerId: bigint;
   isLive: boolean;
+  /** On-chain `source` metadata value; undefined when unknown. */
+  source?: string;
 }
 
 /**
@@ -463,6 +477,9 @@ export function resolveReuseDataSetId(
   }
   const eligible = dataSets
     .filter((ds) => ds.isLive)
+    // Only Haven-labelled sets are reused: sets created under the
+    // default filecoin-pin label are not reused once the label changes.
+    .filter((ds) => ds.source == null || ds.source === HAVEN_DATA_SET_SOURCE)
     .filter((ds) => pinnedProviderIds.length === 0 || pinnedProviderIds.includes(ds.providerId));
   if (preferredDataSetId != null) {
     const preferred = eligible.find((ds) => ds.dataSetId === preferredDataSetId);
@@ -499,6 +516,7 @@ export function resolveReuseDataSetIds(
   }
   const eligible = dataSets
     .filter((ds) => ds.isLive)
+    .filter((ds) => ds.source == null || ds.source === HAVEN_DATA_SET_SOURCE)
     .filter((ds) => pinnedProviderIds.length === 0 || pinnedProviderIds.includes(ds.providerId))
     .sort((a, b) => (a.dataSetId < b.dataSetId ? -1 : a.dataSetId > b.dataSetId ? 1 : 0));
   const preferred = preferredDataSetId != null
@@ -1137,6 +1155,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
           dataSetId: BigInt(ds.dataSetId as bigint | string),
           providerId: BigInt(ds.providerId as bigint | string),
           isLive: ds.isLive === true,
+          source: (ds.metadata as Record<string, string> | undefined)?.source,
         }));
         if (copyTarget <= 1) {
           const single = resolveReuseDataSetId(infos, pinnedProviders, preferredDataSetId, freshDataSet);
@@ -1477,6 +1496,9 @@ class SynapseWrapperImpl implements SynapseWrapper {
         // advertise on IPNI, which fails post-upload verification.
         const pinnedProviders = providerIdsOverride ?? synapseProviderIds();
         const uploadPromise = executeUpload(synapse, stream, rootCid, {
+          // Stamp new data sets source=haven (replaces filecoin-pin's
+          // default label); ignored when reusing an existing set by ID.
+          metadata: { ...HAVEN_DATA_SET_METADATA },
           logger: this._logger as never,
           contextId: filePath.split('/').pop() || 'upload',
           ...(reuseDataSetIds != null && reuseDataSetIds.length > 0

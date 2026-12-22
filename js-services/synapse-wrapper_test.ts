@@ -15,6 +15,7 @@ import {
   formatBytes,
   isValidCid,
   probeRangeCapability,
+  HAVEN_DATA_SET_METADATA,
   resolveReuseDataSetId,
   resolveReuseDataSetIds,
   parseProviderIds,
@@ -270,6 +271,18 @@ test('resolveReuseDataSetId picks oldest live set on pinned provider', () => {
   assert.equal(resolveReuseDataSetId(sets, []), 52242n);
   assert.equal(resolveReuseDataSetId(sets, [7n]), undefined);
   assert.equal(resolveReuseDataSetId([], []), undefined);
+});
+
+test('resolveReuseDataSetId does not reuse default-labelled sets', () => {
+  const sets = [
+    { dataSetId: 52242n, providerId: 9n, isLive: true, source: 'filecoin-pin' },
+    { dataSetId: 52243n, providerId: 9n, isLive: true, source: 'haven' },
+  ];
+  // Sets created under the default label are skipped once Haven labels its own.
+  assert.equal(resolveReuseDataSetId(sets, []), 52243n);
+  assert.equal(resolveReuseDataSetId(sets, [], 52242n), 52243n);
+  assert.deepEqual(resolveReuseDataSetIds(sets, [], 1), [52243n]);
+  assert.equal(HAVEN_DATA_SET_METADATA.source, 'haven');
 });
 
 test('resolveReuseDataSetId prefers the recorded epoch set (item 12)', () => {
