@@ -1,4 +1,4 @@
-"""Video thumbnail generation using FFmpeg.
+"""Video thumbnail generation using PyAV (via frames.extract_frames).
 
 This module provides functions to generate thumbnail images from video files
 at specified timestamps with customizable dimensions.
@@ -64,72 +64,19 @@ async def generate_thumbnail(
     
     width, height = size
     
-    # Build FFmpeg command
-    cmd: list[str | Any] = [
-        "ffmpeg",
-        "-y",  # Overwrite output file if exists
-        "-ss", str(timestamp),  # Seek to timestamp
-        "-i", str(video_path),  # Input file
-        "-vframes", "1",  # Extract single frame
-        "-vf", f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2",
-        "-q:v", str(quality),  # Quality setting
-    ]
-    
-    # Add format-specific options
-    if ext in (".jpg", ".jpeg"):
-        cmd.extend(["-f", "image2", "-c:v", "mjpeg"])
-    elif ext == ".png":
-        cmd.extend(["-f", "image2", "-c:v", "png"])
-    elif ext == ".webp":
-        cmd.extend(["-f", "image2", "-c:v", "libwebp"])
-    
-    cmd.append(str(output_path))
-    
+    # PyAV via frames.extract_frames: one in-process decode, no ffmpeg.
+    from haven_cli.media.frames import extract_frames
+
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await proc.communicate()
-        
-        if proc.returncode != 0:
-            stderr_text = stderr.decode("utf-8", errors="replace")
-            raise FFmpegError(
-                f"FFmpeg failed to generate thumbnail",
-                path=str(video_path),
-                returncode=proc.returncode,
-                stderr=stderr_text,
-            )
-        
-        # Verify the thumbnail was created
-        if not output_path.exists():
-            raise ThumbnailError(
-                "Thumbnail file was not created",
-                path=str(output_path),
-            )
-        
-        if output_path.stat().st_size == 0:
-            output_path.unlink()  # Clean up empty file
-            raise ThumbnailError(
-                "Generated thumbnail is empty",
-                path=str(output_path),
-            )
-        
-        return output_path
-        
-    except FileNotFoundError as e:
-        raise FFmpegError(
-            "ffmpeg not found. Please install FFmpeg.",
-            path=str(video_path),
-        ) from e
+        frames = await extract_frames(video_path, [timestamp], width=width, height=height)
     except Exception as e:
-        if isinstance(e, (ThumbnailError, FFmpegError)):
-            raise
-        raise ThumbnailError(
-            f"Unexpected error generating thumbnail: {e}",
-            path=str(video_path),
-        ) from e
+        raise ThumbnailError(f"Failed to extract thumbnail frame: {e}", path=str(video_path)) from e
+    if not frames:
+        raise ThumbnailError("No frame extracted for thumbnail", path=str(output_path))
+    frames[0].save(str(output_path))
+    if not output_path.exists() or output_path.stat().st_size == 0:
+        raise ThumbnailError("Generated thumbnail is empty", path=str(output_path))
+    return output_path
 
 
 async def generate_thumbnails_at_intervals(
@@ -307,64 +254,15 @@ async def generate_preview_grid(
                 path=str(video_path),
             )
         
-        # Use FFmpeg to create grid (montage)
-        filter_parts: list[str] = []
-        
-        # Input files
-        for _ in frame_paths:
-            filter_parts.append("[in]")
-        
-        # Create xstack filter
-        inputs = "".join([f"[{i}:v]" for i in range(len(frame_paths))])
-        layout = "|".join([
-            f"{i % cols}_{i // cols}" if i < len(frame_paths) else "0_0"
-            for i in range(num_frames)
-        ])
-        
-        cmd = [
-            "ffmpeg",
-            "-y",
-        ]
-        
-        for frame_path in frame_paths:
-            cmd.extend(["-i", str(frame_path)])
-        
-        cmd.extend([
-            "-filter_complex",
-            f"{inputs}xstack=inputs={len(frame_paths)}:layout={layout}[out]",
-            "-map", "[out]",
-            "-c:v", "mjpeg",
-            "-q:v", "2",
-            str(output_path),
-        ])
-        
-        try:
-            proc = await asyncio.create_subprocess_exec(
-                *cmd,
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE,
-            )
-            stdout, stderr = await proc.communicate()
-            
-            if proc.returncode != 0:
-                stderr_text = stderr.decode("utf-8", errors="replace")
-                raise FFmpegError(
-                    f"FFmpeg failed to create grid",
-                    path=str(video_path),
-                    returncode=proc.returncode,
-                    stderr=stderr_text,
-                )
-            
-            if not output_path.exists() or output_path.stat().st_size == 0:
-                raise ThumbnailError(
-                    "Grid image was not created",
-                    path=str(output_path),
-                )
-            
-            return output_path
-            
-        except FileNotFoundError as e:
-            raise FFmpegError(
-                "ffmpeg not found. Please install FFmpeg.",
-                path=str(video_path),
-            ) from e
+        # PIL montage (was an ffmpeg xstack): paste frames into the grid.
+        from PIL import Image
+
+        cell_w, cell_h = size[0] // cols, size[1] // rows
+        grid = Image.new("RGB", (cell_w * cols, cell_h * rows), "black")
+        for i, frame_path in enumerate(frame_paths):
+            with Image.open(frame_path) as im:
+                grid.paste(im.convert("RGB"), ((i % cols) * cell_w, (i // cols) * cell_h))
+        grid.save(str(output_path))
+        if not output_path.exists() or output_path.stat().st_size == 0:
+            raise ThumbnailError("Grid image was not created", path=str(output_path))
+        return output_path

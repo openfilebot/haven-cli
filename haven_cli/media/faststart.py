@@ -79,34 +79,29 @@ def needs_faststart(path: str) -> bool:
 def faststart_remux(path: str, *, ffmpeg: str | None = None) -> str | None:
     """Remux ``path`` to a faststart temp file; return its path or ``None``.
 
-    Stream-copy only (no re-encode). ``None`` means the caller should use
-    the original file: ffmpeg missing, remux failed, or the result did
-    not actually move ``moov`` ahead of ``mdat``.
+    Stream-copy only (no re-encode), via PyAV muxing with the faststart
+    movflag — no ffmpeg binary. ``None`` means the caller should use the
+    original file: remux failed, or the result did not actually move
+    ``moov`` ahead of ``mdat``.
     """
-    ffmpeg = ffmpeg or shutil.which("ffmpeg")
-    if not ffmpeg:
-        logger.warning("ffmpeg not found; uploading %s without faststart remux", path)
-        return None
     fd, tmp = tempfile.mkstemp(
         prefix="haven-faststart-", suffix=os.path.splitext(path)[1] or ".mp4"
     )
     os.close(fd)
     try:
-        result = subprocess.run(
-            [
-                ffmpeg, "-y", "-i", path,
-                "-c", "copy", "-movflags", "+faststart", tmp,
-            ],
-            capture_output=True,
-            text=True,
-            timeout=3600,
-            check=False,
-        )
-        if result.returncode != 0 or os.path.getsize(tmp) == 0:
-            logger.warning(
-                "faststart remux failed for %s: %s",
-                path, (result.stderr or "").strip().splitlines()[-1:] or ["unknown error"],
-            )
+        import av
+
+        with av.open(path) as src, av.open(
+            tmp, "w", format="mp4", options={"movflags": "faststart"}
+        ) as dst:
+            out_streams = [dst.add_stream_from_template(s) for s in src.streams]
+            for packet in src.demux():
+                if packet.dts is None:
+                    continue
+                packet.stream = out_streams[packet.stream.index]
+                dst.mux(packet)
+        if os.path.getsize(tmp) == 0:
+            logger.warning("faststart remux produced empty file for %s", path)
             os.unlink(tmp)
             return None
         if needs_faststart(tmp):

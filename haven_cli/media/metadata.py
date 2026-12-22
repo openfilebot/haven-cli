@@ -1,4 +1,4 @@
-"""Video metadata extraction using FFmpeg/ffprobe.
+"""Video metadata extraction using PyAV (in-process, no ffprobe binary).
 
 This module provides functions to extract comprehensive video metadata
 including duration, resolution, codec information, and more.
@@ -115,68 +115,53 @@ def _add_to_cache(video_path: Path, data: dict[str, Any]) -> None:
 
 
 async def _run_ffprobe(video_path: Path) -> dict[str, Any]:
-    """Run ffprobe and return parsed JSON output.
-    
-    Args:
-        video_path: Path to video file
-        
-    Returns:
-        Parsed ffprobe JSON output
-        
-    Raises:
-        FFmpegError: If ffprobe fails or returns invalid output
+    """Probe media with PyAV and return an ffprobe-shaped dict.
+
+    The parsers below were written against ffprobe JSON; PyAV builds the
+    same shape in-process (container/stream attributes), so nothing
+    downstream changes and no ffprobe binary is involved.
     """
-    # Check cache first
     cached = _get_from_cache(video_path)
     if cached is not None:
         return cached
-    
-    cmd = [
-        "ffprobe",
-        "-v", "quiet",
-        "-print_format", "json",
-        "-show_format",
-        "-show_streams",
-        str(video_path),
-    ]
-    
     try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await proc.communicate()
-        
-        if proc.returncode != 0:
-            raise FFmpegError(
-                f"ffprobe failed for {video_path}",
-                path=str(video_path),
-                returncode=proc.returncode,
-                stderr=stderr.decode("utf-8", errors="replace"),
-            )
-        
-        data = json.loads(stdout.decode("utf-8"))
-        _add_to_cache(video_path, data)
-        return data
-        
-    except FileNotFoundError as e:
-        raise FFmpegError(
-            "ffprobe not found. Please install FFmpeg.",
-            path=str(video_path),
-        ) from e
-    except json.JSONDecodeError as e:
-        raise FFmpegError(
-            f"Failed to parse ffprobe output: {e}",
-            path=str(video_path),
-        ) from e
+        data = await asyncio.to_thread(_probe_pyav, video_path)
     except Exception as e:
-        if isinstance(e, FFmpegError):
-            raise
-        raise FFmpegError(
-            f"Unexpected error running ffprobe: {e}",
-            path=str(video_path),
-        ) from e
+        raise FFmpegError(f"PyAV probe failed for {video_path}: {e}", path=str(video_path)) from e
+    _add_to_cache(video_path, data)
+    return data
+
+
+def _probe_pyav(video_path: Path) -> dict[str, Any]:
+    import av
+
+    streams: list[dict[str, Any]] = []
+    with av.open(str(video_path)) as container:
+        for s in container.streams:
+            cc = s.codec_context
+            entry: dict[str, Any] = {
+                "codec_type": s.type,
+                "codec_name": cc.name if cc else "",
+                "duration_ts": int(s.duration) if s.duration else 0,
+                "time_base": str(s.time_base) if s.time_base else "1/1",
+            }
+            if s.type == "video":
+                entry.update({
+                    "width": cc.width if cc else 0,
+                    "height": cc.height if cc else 0,
+                    "r_frame_rate": str(getattr(s, "average_rate", None) or getattr(s.codec_context, "framerate", None) or "0/1"),
+                    "bit_rate": str(cc.bit_rate or 0),
+                })
+            elif s.type == "audio":
+                entry.update({"channels": cc.channels if cc else 0, "bit_rate": str(cc.bit_rate or 0)})
+            streams.append(entry)
+        fmt = {
+            "duration": str((container.duration or 0) / 1_000_000),
+            "bit_rate": str(container.bit_rate or 0),
+            "format_name": container.format.name if container.format else "",
+            "size": str(video_path.stat().st_size),
+        }
+    return {"streams": streams, "format": fmt}
 
 
 def _parse_video_stream(stream: dict[str, Any]) -> dict[str, Any]:
