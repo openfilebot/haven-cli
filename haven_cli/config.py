@@ -137,6 +137,10 @@ class PipelineConfig:
     # VLM Analysis - Core Settings
     # Matches backend AppConfig defaults
     vlm_enabled: bool = True
+    # Attestation (canister-signed holder proof requested during Arkiv
+    # sync). Independent of sync itself: sync_enabled publishes entities;
+    # this only controls the attestation request inside the sync step.
+    attestation_enabled: bool = True
     vlm_model: str = "zai-org/glm-4.6v-flash"  # Matches backend llm_model default
     vlm_api_key: Optional[str] = None
     vlm_timeout: float = 70.0  # Matches backend request_timeout
@@ -1345,6 +1349,7 @@ def _config_to_dict(config: HavenConfig, mask_secrets: bool = True) -> dict[str,
         },
         "pipeline": {
             "vlm_enabled": config.pipeline.vlm_enabled,
+            "attestation_enabled": config.pipeline.attestation_enabled,
             "vlm_model": config.pipeline.vlm_model,
             "vlm_api_key": mask_value("vlm_api_key", config.pipeline.vlm_api_key),
             "vlm_timeout": config.pipeline.vlm_timeout,

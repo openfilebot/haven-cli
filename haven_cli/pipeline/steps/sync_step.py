@@ -294,6 +294,20 @@ class SyncStep(ConditionalStep):
         does not abort the sync step. The upload proceeds without attestation in
         that case.
         """
+        # Operator switch: attestation_enabled=false in [pipeline]
+        # disables the canister attestation request while Arkiv sync
+        # itself stays on.
+        _pipeline_cfg = self._config.get("pipeline")
+        _attestation = self._config.get(
+            "attestation_enabled",
+            getattr(_pipeline_cfg, "attestation_enabled", None)
+            if not isinstance(_pipeline_cfg, dict)
+            else _pipeline_cfg.get("attestation_enabled"),
+        )
+        if _attestation is False:
+            logger.info("Attestation disabled by config (attestation_enabled=false)")
+            return
+
         # Only attest gated (encrypted) content
         if not context.encryption_metadata:
             return
