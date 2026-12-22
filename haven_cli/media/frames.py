@@ -60,11 +60,16 @@ async def extract_frames(
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp_path = Path(tmpdir)
 
-        # Extract frames concurrently for better performance
-        tasks = [
-            _extract_single_frame(video_path, ts, tmp_path, i, width, height)
-            for i, ts in enumerate(timestamps)
-        ]
+        # Bounded concurrency: ffmpeg per frame is the memory hog, not
+        # the (remote) VLM. Two at a time keeps this a sip — gathering all
+        # timestamps at once OOM-killed the daemon on a low-RAM box.
+        sem = asyncio.Semaphore(2)
+
+        async def _bounded(i: int, ts: float):
+            async with sem:
+                return await _extract_single_frame(video_path, ts, tmp_path, i, width, height)
+
+        tasks = [_bounded(i, ts) for i, ts in enumerate(timestamps)]
 
         results = await asyncio.gather(*tasks, return_exceptions=True)
 
