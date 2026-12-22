@@ -8,7 +8,6 @@ and thumbnail generation.
 from __future__ import annotations
 
 import asyncio
-import tempfile
 from pathlib import Path
 from typing import List
 
@@ -55,51 +54,13 @@ async def extract_frames(
     if not timestamps:
         return []
 
-    # Primary path: PyAV (declared dependency, av==19.1.0) decodes
-    # in-process with a single container — no ffmpeg subprocess per
-    # frame, which is what makes this light on RAM. Falls back to the
-    # bounded ffmpeg path below when PyAV can't open the file.
-    try:
-        return await asyncio.to_thread(
-            _extract_frames_pyav, video_path, timestamps, output_format, width, height
-        )
-    except Exception:
-        pass
-
-    frames: List[Image.Image] = []
-
-    with tempfile.TemporaryDirectory() as tmpdir:
-        tmp_path = Path(tmpdir)
-
-        # Bounded concurrency: ffmpeg per frame is the memory hog, not
-        # the (remote) VLM. Two at a time keeps this a sip — gathering all
-        # timestamps at once OOM-killed the daemon on a low-RAM box.
-        sem = asyncio.Semaphore(2)
-
-        async def _bounded(i: int, ts: float):
-            async with sem:
-                return await _extract_single_frame(video_path, ts, tmp_path, i, width, height)
-
-        tasks = [_bounded(i, ts) for i, ts in enumerate(timestamps)]
-
-        results = await asyncio.gather(*tasks, return_exceptions=True)
-
-        for result in results:
-            if isinstance(result, Exception):
-                # Log warning but continue with other frames
-                continue
-            if result is not None:
-                try:
-                    # Open and convert to requested format
-                    img = Image.open(result)
-                    if output_format and img.mode != output_format:
-                        img = img.convert(output_format)
-                    frames.append(img)
-                except Exception:
-                    # Skip frames that can't be opened
-                    continue
-
-    return frames
+    # PyAV (declared dependency, av==19.1.0) decodes in-process with a
+    # single container — no ffmpeg subprocess per frame, which is what
+    # makes this light on RAM. If PyAV cannot open or decode the file,
+    # the error propagates: extraction either works or it fails loudly.
+    return await asyncio.to_thread(
+        _extract_frames_pyav, video_path, timestamps, output_format, width, height
+    )
 
 
 def _extract_frames_pyav(
@@ -132,81 +93,6 @@ def _extract_frames_pyav(
                 by_index[index] = canvas
                 break
     return [by_index[i] for i in sorted(by_index)]
-
-
-async def _extract_single_frame(
-    video_path: Path,
-    timestamp: float,
-    output_dir: Path,
-    index: int,
-    width: int = 320,
-    height: int = 320,
-) -> Path | None:
-    """
-    Extract a single frame at the specified timestamp.
-
-    Args:
-        video_path: Path to video file
-        timestamp: Timestamp in seconds
-        output_dir: Directory to save the frame
-        index: Frame index for naming
-        width: Target width for the frame
-        height: Target height for the frame
-
-    Returns:
-        Path to the extracted frame, or None if extraction failed
-    """
-    output_path = output_dir / f"frame_{index:04d}.png"
-
-    # FFmpeg command to extract frame at specific timestamp
-    # -ss: seek to timestamp (placed before -i for faster seeking)
-    # -i: input file
-    # -vframes: extract only 1 frame
-    # -vf: video filter for scaling
-    # -f: output format
-    cmd = [
-        "ffmpeg",
-        "-y",  # Overwrite output
-        "-ss",
-        str(timestamp),
-        "-i",
-        str(video_path),
-        "-vframes",
-        "1",
-        "-vf",
-        f"scale={width}:{height}:force_original_aspect_ratio=decrease,pad={width}:{height}:(ow-iw)/2:(oh-ih)/2:black",
-        "-f",
-        "image2",
-        "-pix_fmt",
-        "rgb24",
-        str(output_path),
-    ]
-
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *cmd,
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-        )
-        stdout, stderr = await proc.communicate()
-
-        if proc.returncode != 0:
-            raise FFmpegError(
-                f"Failed to extract frame at {timestamp}s",
-                path=str(video_path),
-                returncode=proc.returncode,
-                stderr=stderr.decode("utf-8", errors="replace"),
-            )
-
-        if output_path.exists():
-            return output_path
-        return None
-
-    except FileNotFoundError as e:
-        raise FFmpegError(
-            "ffmpeg not found. Please install FFmpeg.",
-            path=str(video_path),
-        ) from e
 
 
 async def extract_frames_uniform(
