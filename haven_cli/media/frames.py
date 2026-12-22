@@ -55,6 +55,17 @@ async def extract_frames(
     if not timestamps:
         return []
 
+    # Primary path: PyAV (declared dependency, av==19.1.0) decodes
+    # in-process with a single container — no ffmpeg subprocess per
+    # frame, which is what makes this light on RAM. Falls back to the
+    # bounded ffmpeg path below when PyAV can't open the file.
+    try:
+        return await asyncio.to_thread(
+            _extract_frames_pyav, video_path, timestamps, output_format, width, height
+        )
+    except Exception:
+        pass
+
     frames: List[Image.Image] = []
 
     with tempfile.TemporaryDirectory() as tmpdir:
@@ -89,6 +100,38 @@ async def extract_frames(
                     continue
 
     return frames
+
+
+def _extract_frames_pyav(
+    video_path: Path,
+    timestamps: List[float],
+    output_format: str,
+    width: int,
+    height: int,
+) -> List[Image.Image]:
+    """Extract frames with PyAV: one container, one decoder, sequential
+    seeks in timestamp order. Returns frames in the caller's order."""
+    import av
+
+    ordered = sorted(enumerate(timestamps), key=lambda p: p[1])
+    by_index: dict[int, Image.Image] = {}
+    with av.open(str(video_path)) as container:
+        stream = container.streams.video[0]
+        stream.thread_type = "AUTO"
+        for index, ts in ordered:
+            container.seek(int(ts / float(stream.time_base)), stream=stream)
+            for frame in container.decode(stream):
+                if frame.time is not None and frame.time < ts:
+                    continue
+                img = frame.to_image().convert(output_format or "RGB")
+                img.thumbnail((width, height))
+                # Pad to the requested box on black, matching the old
+                # ffmpeg scale+pad behaviour callers expect.
+                canvas = Image.new(output_format or "RGB", (width, height), "black")
+                canvas.paste(img, ((width - img.width) // 2, (height - img.height) // 2))
+                by_index[index] = canvas
+                break
+    return [by_index[i] for i in sorted(by_index)]
 
 
 async def _extract_single_frame(
