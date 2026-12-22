@@ -447,6 +447,19 @@ export const HAVEN_DATA_SET_METADATA: Record<string, string> = {
   source: HAVEN_DATA_SET_SOURCE,
 };
 
+/**
+ * Data-set metadata for a new Haven set. `source=haven` is fixed so all
+ * Haven sets are findable across wallets; `gate` is dynamic — the token
+ * contract address gating this upload — so storage can be aggregated
+ * per DAO (per gating 0x) on-chain. Ungated uploads carry no `gate`.
+ */
+export function havenDataSetMetadata(gate?: unknown): Record<string, string> {
+  const address = typeof gate === 'string' ? gate.trim().toLowerCase() : '';
+  return /^0x[0-9a-f]{40}$/.test(address)
+    ? { ...HAVEN_DATA_SET_METADATA, gate: address }
+    : { ...HAVEN_DATA_SET_METADATA };
+}
+
 export interface ExistingDataSetInfo {
   dataSetId: bigint;
   providerId: bigint;
@@ -1138,6 +1151,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
         ? Math.floor(uploadArgs.copies)
         : synapseCopies();
       let reuseDataSetIds: bigint[] | undefined;
+      const dataSetGate = (uploadParams.metadata as Record<string, unknown> | undefined)?.gate;
       try {
         const existing = await (synapse.storage as unknown as {
           findDataSets?: () => Promise<Array<Record<string, unknown>>>;
@@ -1254,7 +1268,8 @@ class SynapseWrapperImpl implements SynapseWrapper {
               undefined,
               group.length,
               group,
-              excludeProviders
+              excludeProviders,
+              dataSetGate
             )
           ));
           const fulfilled = settled
@@ -1286,7 +1301,8 @@ class SynapseWrapperImpl implements SynapseWrapper {
             reuseDataSetIds,
             copyTarget,
             pinnedProviders,
-            excludeProviders
+            excludeProviders,
+            dataSetGate
           );
         }
       } finally {
@@ -1455,7 +1471,8 @@ class SynapseWrapperImpl implements SynapseWrapper {
     reuseDataSetIds?: bigint[],
     copyTarget: number = synapseCopies(),
     providerIdsOverride?: bigint[],
-    excludeProviderIds: bigint[] = []
+    excludeProviderIds: bigint[] = [],
+    dataSetGate?: unknown
   ): Promise<UploadExecutionResult> {
     let lastError: Error | null = null;
     
@@ -1498,7 +1515,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
         const uploadPromise = executeUpload(synapse, stream, rootCid, {
           // Stamp new data sets source=haven (replaces filecoin-pin's
           // default label); ignored when reusing an existing set by ID.
-          metadata: { ...HAVEN_DATA_SET_METADATA },
+          metadata: { ...havenDataSetMetadata(dataSetGate) },
           logger: this._logger as never,
           contextId: filePath.split('/').pop() || 'upload',
           ...(reuseDataSetIds != null && reuseDataSetIds.length > 0

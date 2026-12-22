@@ -1431,8 +1431,25 @@ class UploadStep(ConditionalStep):
             elif len(initial_provider_ids) < target_copies:
                 initial_provider_ids = initial_provider_ids[:target_copies]
 
+        # Dynamic per-DAO tag: the gate token contract for this upload,
+        # stamped on the data set as gate=<address> alongside source=haven
+        # so storage aggregates per DAO on-chain. Empty when ungated.
+        _gate_token = ""
+        if encryption_metadata is not None:
+            _gate = getattr(encryption_metadata, "gate", None)
+            if isinstance(_gate, dict):
+                _gate_token = str(_gate.get("tokenAddress") or "")
+        if not _gate_token:
+            _pipeline_cfg2 = self._config.get("pipeline") or {}
+            _gate_token = str(
+                self._config.get("token_contract")
+                or (_pipeline_cfg2.get("token_contract") if isinstance(_pipeline_cfg2, dict) else "")
+                or config.get("token_contract")
+                or ""
+            )
         upload_metadata = {
             "encrypted": encryption_metadata is not None,
+            "gate": _gate_token.strip().lower(),
             "dataSetId": config.get("data_set_id"),
             # Item 12: freshDataSet forces a new dataset for
             # the first upload of a new AOL epoch.

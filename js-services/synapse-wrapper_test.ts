@@ -16,6 +16,7 @@ import {
   isValidCid,
   probeRangeCapability,
   HAVEN_DATA_SET_METADATA,
+  havenDataSetMetadata,
   resolveReuseDataSetId,
   resolveReuseDataSetIds,
   parseProviderIds,
@@ -283,6 +284,17 @@ test('resolveReuseDataSetId does not reuse default-labelled sets', () => {
   assert.equal(resolveReuseDataSetId(sets, [], 52242n), 52243n);
   assert.deepEqual(resolveReuseDataSetIds(sets, [], 1), [52243n]);
   assert.equal(HAVEN_DATA_SET_METADATA.source, 'haven');
+});
+
+test('havenDataSetMetadata stamps source plus dynamic gate tag', () => {
+  assert.deepEqual(havenDataSetMetadata('0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48'), {
+    source: 'haven',
+    gate: '0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48',
+  });
+  // Ungated or malformed gate: source only, no invented DAO.
+  assert.deepEqual(havenDataSetMetadata(''), { source: 'haven' });
+  assert.deepEqual(havenDataSetMetadata('nouns'), { source: 'haven' });
+  assert.deepEqual(havenDataSetMetadata(undefined), { source: 'haven' });
 });
 
 test('resolveReuseDataSetId prefers the recorded epoch set (item 12)', () => {
