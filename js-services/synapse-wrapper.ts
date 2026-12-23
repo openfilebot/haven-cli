@@ -466,6 +466,8 @@ export interface ExistingDataSetInfo {
   isLive: boolean;
   /** On-chain `source` metadata value; undefined when unknown. */
   source?: string;
+  /** On-chain `gate` metadata value; undefined when unknown. */
+  gate?: string;
 }
 
 /**
@@ -1170,13 +1172,22 @@ class SynapseWrapperImpl implements SynapseWrapper {
           providerId: BigInt(ds.providerId as bigint | string),
           isLive: ds.isLive === true,
           source: (ds.metadata as Record<string, string> | undefined)?.source,
+          gate: (ds.metadata as Record<string, string> | undefined)?.gate,
         }));
+        // A set tagged for a different gate must not absorb this upload:
+        // its data-set tag is fixed at creation, so reusing it would
+        // attribute this DAO's storage to another community.
+        const desiredGate = typeof dataSetGate === 'string' && /^0x[0-9a-fA-F]{40}$/.test(dataSetGate.trim())
+          ? dataSetGate.trim().toLowerCase() : undefined;
+        const gateEligible = desiredGate
+          ? infos.filter((ds) => ds.gate == null || ds.gate.toLowerCase() === desiredGate)
+          : infos;
         if (copyTarget <= 1) {
-          const single = resolveReuseDataSetId(infos, pinnedProviders, preferredDataSetId, freshDataSet);
+          const single = resolveReuseDataSetId(gateEligible, pinnedProviders, preferredDataSetId, freshDataSet);
           reuseDataSetIds = single != null ? [single] : undefined;
         } else {
           reuseDataSetIds = resolveReuseDataSetIds(
-            infos,
+            gateEligible,
             pinnedProviders,
             copyTarget,
             preferredDataSetId,
