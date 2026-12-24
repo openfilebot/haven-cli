@@ -66,6 +66,10 @@ class ProviderScore:
     known: bool
     quarantined: bool
     avg_throughput: float | None = None
+    # Decayed outcome totals behind `score` (0.0 when unknown). Lets
+    # callers tell a statistically meaningful score gap from noise.
+    successes: float = 0.0
+    failures: float = 0.0
 
 
 @dataclass
@@ -163,7 +167,8 @@ class ReputationStore:
         # Laplace-smoothed success rate; no evidence -> neutral.
         value = (successes + 1.0) / (successes + failures + 2.0)
         avg = (row[2] / row[3]) if row[3] else None
-        return ProviderScore(provider_id, value, True, row[6] > now, avg)
+        return ProviderScore(provider_id, value, True, row[6] > now, avg,
+                             successes, failures)
 
     def is_quarantined(self, provider_id: int, *, now: float | None = None) -> bool:
         return self.score(provider_id, now=now).quarantined

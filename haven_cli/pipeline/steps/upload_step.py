@@ -16,6 +16,7 @@ Task 12: Writes progress to UploadJob and PipelineSnapshot tables.
 
 import asyncio
 import base64
+import math
 import logging
 import os
 import time
@@ -1694,7 +1695,7 @@ class UploadStep(ConditionalStep):
 
     def _best_leaf_provider(self, candidates: List[int], *,
                             exclude: set, store: Any,
-                            used: Optional[set] = None) -> Optional[int]:
+                            used: Optional[Any] = None) -> Optional[int]:
         """Best-reputation provider for one leaf (plan §3).
 
         Quarantined/excluded providers are skipped; reputation order
@@ -1715,26 +1716,62 @@ class UploadStep(ConditionalStep):
         if not pool:
             return None
         scores: Dict[int, float] = {}
+        known: Dict[int, bool] = {}
+        totals: Dict[int, float] = {}
         for pid in pool:
             if store is None:
                 scores[pid] = 0.5
+                known[pid] = True
+                totals[pid] = 0.0
                 continue
             try:
-                scores[pid] = float(store.score(pid).score)
+                sc = store.score(pid)
+                scores[pid] = float(sc.score)
+                known[pid] = bool(getattr(sc, "known", True))
+                totals[pid] = (float(getattr(sc, "successes", 0.0))
+                               + float(getattr(sc, "failures", 0.0)))
             except Exception:
                 scores[pid] = 0.5
+                known[pid] = True
+                totals[pid] = 0.0
         best = max(scores.values())
+
+        def _tol(pid: int) -> float:
+            # Laplace-score noise scale: with few outcomes a score gap
+            # is mostly sampling noise and must not win over spreading.
+            p = min(1.0, max(0.0, scores[pid]))
+            return math.sqrt(p * (1.0 - p) / (totals[pid] + 3.0))
+
         # "Otherwise equal" scores (plan §3): reputation scores decay
         # continuously, so float-exact ties essentially never occur for
-        # distinct providers (SP 2 vs SP 9 differed by 2e-6 on arrival,
-        # which pinned every worker to SP 2). Scores within 0.02 count
-        # as equal for the spreading preference; a meaningful reputation
-        # gap still always wins.
-        tied = [p for p in pool if scores[p] >= best - 0.02]
+        # distinct providers, and one Laplace success moves a fresh
+        # provider 0.5 -> 0.667. A provider counts as tied with the
+        # best when its gap is within the noise scale of either score
+        # (floor 0.02); providers with no recorded outcomes count as
+        # tied while the leader's evidence is thin, so each gets
+        # explored. A meaningful, well-evidenced reputation gap
+        # still always wins.
+        best_pid = max(pool, key=lambda q: scores[q])
+        tol_best = _tol(best_pid)
+        tied = [p for p in pool
+                if scores[p] >= best - max(0.02, _tol(p), tol_best)
+                # Unexplored providers auto-tie only while even the
+                # best provider's evidence is thin (<~5 outcomes,
+                # decay makes exact thresholds fuzzy); a
+                # well-evidenced leader keeps priority over unknowns.
+                or (not known[p] and totals[best_pid] < 4.5)]
+        # Spreading: among tied providers prefer the one holding the
+        # fewest leaves of this file (counts), then smallest id. A
+        # plain used/not-used set re-pins to the smallest id once every
+        # provider holds one leaf.
+        counts: Dict[int, int] = {}
         if used:
-            unused = [p for p in tied if p not in used]
-            if unused:
-                tied = unused
+            if isinstance(used, dict):
+                counts = {int(k): int(v) for k, v in used.items()}
+            else:
+                counts = {int(p): 1 for p in used}
+        if counts:
+            return min(tied, key=lambda p: (counts.get(p, 0), p))
         return min(tied)
 
     def _pick_leaf_provider(self, candidates: List[int], *,
@@ -1748,14 +1785,16 @@ class UploadStep(ConditionalStep):
                                      fbl_store: Any,
                                      file_sha256: str) -> Optional[int]:
         """``_best_leaf_provider`` plus the equal-score spreading rule
-        against providers already holding a leaf of this file."""
-        used: set[int] = set()
+        against providers already holding leaves of this file (counts,
+        so spreading keeps balancing instead of re-pinning)."""
+        used: Dict[int, int] = {}
         try:
             for copy in fbl_store.leaf_copies(file_sha256):
                 if copy.get("state") in ("committed", "verified"):
-                    used.add(int(copy["provider_id"]))
+                    pid = int(copy["provider_id"])
+                    used[pid] = used.get(pid, 0) + 1
         except Exception:
-            used = set()
+            used = {}
         return self._best_leaf_provider(candidates, exclude=exclude,
                                         store=store, used=used)
 
@@ -1950,7 +1989,13 @@ class UploadStep(ConditionalStep):
                     _record_failure(exc, error_class, strike=True)
                     if provider is not None:
                         self._record_fbl_provider_failure(rep_store, provider)
-                        self._note_provider_strike(run_state, provider, index)
+                        strikes = self._note_provider_strike(
+                            run_state, provider, index)
+                        if strikes < 2:
+                            # Two-strike rule: one store failure does
+                            # not abandon the provider — retry it once
+                            # (picker bands must not pre-empt this).
+                            forced_provider = provider
                 elif error_class == "payment_wallet":
                     # Wrapper invalidates its preflight cache on payment
                     # errors (§5), so the retry re-prepares with a fresh

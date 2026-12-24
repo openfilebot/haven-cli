@@ -630,6 +630,43 @@ class TestUploadStepFblResumable:
         assert all((l["attempts"] or 0) == 0 for l in store.leaves(sha))
         store.close()
 
+    def test_fresh_reputation_spreads_across_providers(self, tmp_path):
+        # From an empty reputation DB every provider is unknown (0.5).
+        # One Laplace success lifts a provider to 0.667, so a fixed
+        # tolerance would pin all later picks to the first provider.
+        # Picks must keep alternating as counts/scores move.
+        from types import SimpleNamespace
+
+        from haven_cli.pipeline.steps.upload_step import UploadStep
+
+        step = UploadStep(config={"network_mode": "testnet"})
+        rep = _reputation(tmp_path)
+        counts: dict = {}
+        fake_fbl = SimpleNamespace(leaf_copies=lambda sha: [
+            {"provider_id": p, "state": "verified"}
+            for p, c in counts.items() for _ in range(c)])
+        picks = []
+        for _ in range(6):
+            pid = step._pick_leaf_provider_for_file(
+                [2, 9], exclude=set(), store=rep,
+                fbl_store=fake_fbl, file_sha256="unused")
+            picks.append(pid)
+            counts[pid] = counts.get(pid, 0) + 1
+            rep.record_outcome(pid, success=True)
+        assert picks == [2, 9, 2, 9, 2, 9]
+
+    def test_well_evidenced_reputation_gap_still_wins(self, tmp_path):
+        from haven_cli.pipeline.steps.upload_step import UploadStep
+
+        step = UploadStep(config={"network_mode": "testnet"})
+        rep = _reputation(tmp_path)
+        for _ in range(50):
+            rep.record_outcome(2, success=True)
+            rep.record_outcome(9, success=False)
+        pid = step._best_leaf_provider(
+            [2, 9], exclude=set(), store=rep, used={2: 10, 9: 0})
+        assert pid == 2
+
 
 def _sha_of(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
