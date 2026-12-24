@@ -616,6 +616,115 @@ export async function ensureStorageRunway(
   }
 }
 
+/**
+ * Per-bridge upload preflight cache (resumable FBL plan §5).
+ *
+ * A multi-leaf FBL file issues ~200 sequential `synapse.upload` calls
+ * against one bridge process. Each call used to re-run the Filecoin Pay
+ * runway top-up and the readiness ceremony (each with a 10-minute
+ * timeout), and every re-run re-signed a fresh deposit permit — the
+ * stale-nonce/expired-deadline source of the observed EIP-2612
+ * `invalid signature` reverts. The first upload in a sequence prepares
+ * and pays once; later uploads with the same key go straight to the
+ * data-set lookup and `executeUpload`. Any payment-class failure
+ * invalidates the entry, so the next attempt re-prepares with a freshly
+ * signed permit — a permit is never reused after a failure.
+ */
+export const PREFLIGHT_CACHE_TTL_MS = 30 * 60 * 1000;
+
+export interface PreflightCacheEntry {
+  preparedAt: number;
+}
+
+export type PreflightCache = Map<string, PreflightCacheEntry>;
+
+export function preflightCacheKey(parts: {
+  wallet: string;
+  network: string;
+  gate: string;
+  providers: string;
+}): string {
+  return [
+    parts.wallet.toLowerCase(),
+    parts.network,
+    parts.gate.toLowerCase(),
+    parts.providers,
+  ].join('|');
+}
+
+/** True when *key* was prepared within the TTL (sliding: a hit refreshes). */
+export function preflightCacheHit(
+  cache: PreflightCache,
+  key: string,
+  now: number = Date.now(),
+  ttlMs: number = PREFLIGHT_CACHE_TTL_MS,
+): boolean {
+  const entry = cache.get(key);
+  if (!entry) return false;
+  if (now - entry.preparedAt > ttlMs) {
+    cache.delete(key);
+    return false;
+  }
+  entry.preparedAt = now;
+  return true;
+}
+
+export function preflightCacheRecord(
+  cache: PreflightCache,
+  key: string,
+  now: number = Date.now(),
+  ttlMs: number = PREFLIGHT_CACHE_TTL_MS,
+): void {
+  for (const [k, entry] of cache) {
+    if (now - entry.preparedAt > ttlMs) cache.delete(k);
+  }
+  cache.set(key, { preparedAt: now });
+}
+
+const PAYMENT_CLASS_PATTERNS = [
+  'depositwithpermitandapproveoperator',
+  'eip2612',
+  'invalid signature',
+  'permit',
+  'allowance',
+  'approveoperator',
+  'insufficient balance',
+  'insufficient funds',
+  'insufficient usdfc',
+  'not enough funds',
+];
+
+/** True when *error* (or anything in its `cause` chain) is payment-class. */
+export function isPaymentClassError(error: unknown): boolean {
+  let current: unknown = error;
+  for (let depth = 0; depth < 6 && current != null; depth++) {
+    const text = current instanceof Error
+      ? `${current.name}: ${current.message}`
+      : typeof current === 'string'
+        ? current
+        : (() => {
+            try {
+              return JSON.stringify(current);
+            } catch {
+              return String(current);
+            }
+          })();
+    const lower = text.toLowerCase();
+    if (PAYMENT_CLASS_PATTERNS.some((p) => lower.includes(p))) return true;
+    current = (current as { cause?: unknown })?.cause;
+  }
+  return false;
+}
+
+/** True when any failed attempt in an upload result is payment-class. */
+export function uploadResultHasPaymentFailure(result: {
+  failedAttempts?: unknown;
+}): boolean {
+  const attempts = serializeFailedAttempts(result.failedAttempts);
+  return attempts.some((a) =>
+    isPaymentClassError(`${a.error ?? ''} ${a.cause ?? ''}`));
+}
+
 function pieceUrlResolvers(_synapse: Synapse): ResolvePieceUrlTypes.ResolverFnType[] {
   return [filbeamResolver, chainResolver];
 }
@@ -679,10 +788,18 @@ function assertFocUploadCommitted(uploadResult: UploadExecutionResult): void {
   const copies = uploadResult.copies ?? [];
   if (copies.length === 0) {
     const failedCount = uploadResult.failedAttempts?.length ?? 0;
+    // Surface the failed attempts' causes: Python's FBL leaf classifier
+    // reads the payment class (e.g. an EIP-2612 permit revert) from this
+    // text instead of guessing from the generic zero-copies message.
+    const causes = serializeFailedAttempts(uploadResult.failedAttempts)
+      .slice(0, 3)
+      .map((a) => `${a.providerId ?? '?'}: ${a.cause ?? a.error ?? 'unknown error'}`)
+      .join('; ');
     throw new Error(
       `FOC upload returned zero copies (complete=false, failedAttempts=${failedCount}) — ` +
         'piece was not committed to warm storage on FVM. ' +
-        'Wallet may lack tFIL/USDFC or PDP commit did not finish.'
+        'Wallet may lack tFIL/USDFC or PDP commit did not finish.' +
+        (causes ? ` Failed attempts: ${causes}` : '')
     );
   }
   if (!uploadResult.complete) {
@@ -702,6 +819,7 @@ class SynapseWrapperImpl implements SynapseWrapper {
   private _synapse: Synapse | null = null;
   private _networkMode = 'testnet';
   private _providerCache: { at: number; providers: Record<string, unknown>[] } | null = null;
+  private _preflightCache: PreflightCache = new Map();
   private _logger = createLogger();
 
   get isConnected(): boolean {
@@ -1093,6 +1211,10 @@ class SynapseWrapperImpl implements SynapseWrapper {
     // Normalize private key (add 0x prefix if missing)
     const normalizedPrivateKey = privateKey.startsWith('0x') ? privateKey : `0x${privateKey}`;
 
+    // Set once the preflight cache key is computed below; the catch
+    // invalidates it on any payment-class failure (plan §5).
+    let preflightKey: string | undefined;
+
     try {
       // Initialize Synapse
       onProgress?.({
@@ -1206,40 +1328,67 @@ class SynapseWrapperImpl implements SynapseWrapper {
       // all copies is a safe upper bound (excess stays in Filecoin Pay).
       const newDataSetCount = reuseDataSetIds != null ? 0 : copyTarget;
 
-      // Top up Filecoin Pay runway before readiness check (auto-deposit USDFC)
-      console.error('[synapse-wrapper] Ensuring storage runway...');
-      await this._withTimeout(
-        'ensureStorageRunway',
-        ensureStorageRunway(synapse, carFileSize, filecoinWithCdnEnabled(), this._logger, newDataSetCount),
-        600000
-      );
-      console.error('[synapse-wrapper] Storage runway ensured.');
+      // Per-bridge preflight cache (plan §5): the runway + readiness
+      // ceremony runs once per wallet/network/gate/provider sequence.
+      // FBL leaf sequences reuse it; any payment-class failure below
+      // invalidates the entry so the next attempt re-prepares. The
+      // data-set reuse lookup above still runs on every upload, and
+      // gate eligibility there is untouched.
+      {
+        const gateForKey = typeof dataSetGate === 'string' ? dataSetGate : '';
+        const providerContext = [
+          ...pinnedProviders.map(String),
+          ...(reuseDataSetIds ?? []).map(String),
+        ].join(',');
+        preflightKey = preflightCacheKey({
+          wallet: String(synapse.client.account.address ?? ''),
+          network: `${this._networkMode}:${rpcUrl}`,
+          gate: gateForKey,
+          providers: providerContext,
+        });
+      }
+      if (preflightCacheHit(this._preflightCache, preflightKey)) {
+        console.error(
+          '[synapse-wrapper] Preflight cache hit; skipping runway/readiness ' +
+          `preparation (key=${preflightKey})`
+        );
+      } else {
+        // Top up Filecoin Pay runway before readiness check (auto-deposit USDFC)
+        console.error('[synapse-wrapper] Ensuring storage runway...');
+        await this._withTimeout(
+          'ensureStorageRunway',
+          ensureStorageRunway(synapse, carFileSize, filecoinWithCdnEnabled(), this._logger, newDataSetCount),
+          600000
+        );
+        console.error('[synapse-wrapper] Storage runway ensured.');
 
-      // Check upload readiness (payment validation)
-      console.error('[synapse-wrapper] Starting checkUploadReadiness...');
-      console.error('[synapse-wrapper] RPC URL:', rpcUrl);
-      console.error('[synapse-wrapper] File size:', carFileSize);
-      
-      // Wrap checkUploadReadiness with timeout to prevent indefinite hanging on RPC calls
-      const readiness = await this._withTimeout(
-        'checkUploadReadiness',
-        checkUploadReadiness({
-          synapse,
-          fileSize: carFileSize,
-          autoConfigureAllowances: true,
-        }),
-        600000 // 600 second (10 minute) timeout for readiness check
-      );
+        // Check upload readiness (payment validation)
+        console.error('[synapse-wrapper] Starting checkUploadReadiness...');
+        console.error('[synapse-wrapper] RPC URL:', rpcUrl);
+        console.error('[synapse-wrapper] File size:', carFileSize);
 
-      console.error('[synapse-wrapper] Readiness check complete, status:', readiness.status);
-      
-      if (readiness.status === 'blocked') {
-        const errorMessage =
-          readiness.validation?.errorMessage ||
-          (readiness.suggestions && readiness.suggestions.length > 0 
-            ? readiness.suggestions.join('. ') 
-            : 'Upload blocked: Payment setup incomplete');
-        throw new Error(errorMessage);
+        // Wrap checkUploadReadiness with timeout to prevent indefinite hanging on RPC calls
+        const readiness = await this._withTimeout(
+          'checkUploadReadiness',
+          checkUploadReadiness({
+            synapse,
+            fileSize: carFileSize,
+            autoConfigureAllowances: true,
+          }),
+          600000 // 600 second (10 minute) timeout for readiness check
+        );
+
+        console.error('[synapse-wrapper] Readiness check complete, status:', readiness.status);
+
+        if (readiness.status === 'blocked') {
+          const errorMessage =
+            readiness.validation?.errorMessage ||
+            (readiness.suggestions && readiness.suggestions.length > 0
+              ? readiness.suggestions.join('. ')
+              : 'Upload blocked: Payment setup incomplete');
+          throw new Error(errorMessage);
+        }
+        preflightCacheRecord(this._preflightCache, preflightKey);
       }
 
       // filecoin-pin 0.21+: executeUpload takes Synapse directly (uploadToSynapse → synapse.storage.upload).
@@ -1326,6 +1475,20 @@ class SynapseWrapperImpl implements SynapseWrapper {
         totalBytes: carFileSize,
         percentage: 100,
       });
+
+      // A payment-class failed attempt (even in an otherwise degraded
+      // success) invalidates the preflight cache: the next upload in
+      // the sequence must re-prepare with a fresh permit (§5).
+      if (
+        preflightKey &&
+        uploadResultHasPaymentFailure(uploadResult as { failedAttempts?: unknown })
+      ) {
+        console.error(
+          `[synapse-wrapper] Payment-class failure in failedAttempts; ` +
+          `invalidating preflight cache (key=${preflightKey})`
+        );
+        this._preflightCache.delete(preflightKey);
+      }
 
       assertFocUploadCommitted(uploadResult);
 
@@ -1416,6 +1579,16 @@ class SynapseWrapperImpl implements SynapseWrapper {
         catalogOwner,
       };
     } catch (error) {
+      // Never reuse a permit after a payment-class failure (§5): drop
+      // the cached preparation so the next attempt re-runs runway +
+      // readiness with a freshly signed permit.
+      if (preflightKey && isPaymentClassError(error)) {
+        console.error(
+          `[synapse-wrapper] Payment-class upload failure; invalidating ` +
+          `preflight cache (key=${preflightKey}): ${error instanceof Error ? error.message : String(error)}`
+        );
+        this._preflightCache.delete(preflightKey);
+      }
       const errorMessage = error instanceof Error ? error.message : String(error);
       throw new Error(`Upload failed: ${errorMessage}`);
     }

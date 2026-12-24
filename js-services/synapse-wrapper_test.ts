@@ -27,6 +27,12 @@ import {
   synapseExcludeProviderIds,
   synapseMinCopies,
   synapseProviderIds,
+  isPaymentClassError,
+  preflightCacheHit,
+  preflightCacheKey,
+  preflightCacheRecord,
+  PREFLIGHT_CACHE_TTL_MS,
+  uploadResultHasPaymentFailure,
 } from './synapse-wrapper.ts';
 
 test('supportsStreamingFetchBody returns true on Node.js and streams before source closes (#1218)', async () => {
@@ -228,6 +234,73 @@ test('upload tops up Filecoin Pay runway before readiness check', () => {
   assert.equal(DEFAULT_STORAGE_RUNWAY_DAYS, 30);
   // Reusing an existing data set needs no new-dataset lockup funding.
   assert.equal(buildStorageFundingOptions(18505657, true, 0).newDataSetCount, 0);
+});
+
+test('preflight cache: second upload in a sequence reuses preparation', () => {
+  // FBL plan §5: the runway/readiness ceremony runs once per
+  // wallet/network/gate/provider sequence; repeats hit the cache.
+  const cache = new Map();
+  const key = preflightCacheKey({
+    wallet: '0xAbC', network: 'testnet:wss://rpc', gate: '0xGate', providers: '2,9',
+  });
+  assert.equal(preflightCacheHit(cache, key, 1000), false);
+  preflightCacheRecord(cache, key, 1000);
+  assert.equal(preflightCacheHit(cache, key, 2000), true);
+  // Sliding TTL: still fresh long after the first preparation.
+  assert.equal(preflightCacheHit(cache, key, 2000 + PREFLIGHT_CACHE_TTL_MS - 1), true);
+  // Expired entries miss and are evicted.
+  assert.equal(
+    preflightCacheHit(cache, key, 2000 + PREFLIGHT_CACHE_TTL_MS - 1 + PREFLIGHT_CACHE_TTL_MS + 1),
+    false,
+  );
+  assert.equal(cache.has(key), false);
+});
+
+test('preflight cache key separates wallet, network, gate, and providers', () => {
+  const base = { wallet: '0xa', network: 'testnet:x', gate: '0xg1', providers: '2' };
+  const key = preflightCacheKey(base);
+  assert.notEqual(key, preflightCacheKey({ ...base, wallet: '0xb' }));
+  assert.notEqual(key, preflightCacheKey({ ...base, network: 'mainnet:x' }));
+  assert.notEqual(key, preflightCacheKey({ ...base, gate: '0xg2' }));
+  assert.notEqual(key, preflightCacheKey({ ...base, providers: '9' }));
+  // Wallet/gate casing is normalised (checksummed vs lower-case forms).
+  assert.equal(
+    preflightCacheKey({ ...base, wallet: '0xA', gate: '0xG1' }),
+    preflightCacheKey({ ...base, wallet: '0xa', gate: '0xg1' }),
+  );
+});
+
+test('payment-class errors invalidate the preflight cache', () => {
+  const cache = new Map();
+  const key = preflightCacheKey({
+    wallet: '0xa', network: 'testnet:x', gate: '', providers: '2',
+  });
+  preflightCacheRecord(cache, key, 1000);
+  const permit = new Error(
+    'depositWithPermitAndApproveOperator reverted: EIP2612: invalid signature',
+  );
+  assert.equal(isPaymentClassError(permit), true);
+  if (isPaymentClassError(permit)) cache.delete(key);
+  assert.equal(preflightCacheHit(cache, key, 2000), false);
+
+  // Cause chains are walked.
+  const wrapped = new Error('Upload failed: FOC upload returned zero copies');
+  (wrapped as Error & { cause?: unknown }).cause = new Error(
+    'provider 2: insufficient allowance for operator',
+  );
+  assert.equal(isPaymentClassError(wrapped), true);
+  // Transport/provider failures are not payment-class.
+  assert.equal(isPaymentClassError(new Error('RPC request failed')), false);
+  assert.equal(isPaymentClassError(new Error('SP 72 failed to store')), false);
+  assert.equal(isPaymentClassError(new Error('Upload timeout after 1000ms')), false);
+
+  // Failed-attempt rows carry the payment class to the invalidator.
+  assert.equal(uploadResultHasPaymentFailure({
+    failedAttempts: [{ providerId: '2', error: 'reverted', cause: 'EIP2612: invalid signature' }],
+  }), true);
+  assert.equal(uploadResultHasPaymentFailure({
+    failedAttempts: [{ providerId: '2', error: 'timeout' }],
+  }), false);
 });
 
 test('synapseCopies defaults to 1, env overrides', () => {

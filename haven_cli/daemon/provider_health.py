@@ -198,6 +198,11 @@ class HealthDeps:
     # Its return value (flipped dishes) is consumed by that helper,
     # never discarded here.
     drain_retrievability_sink: Callable[[], Any] | None = None
+    # FBL progress drain on each health tick (and, via the loop's first
+    # tick shortly after startup, at daemon start): re-probes pending
+    # FBL leaves, tops up leaf copies, and requeues parked FBL uploads
+    # through the pipeline manager's single-flighted helper.
+    drain_fbl: Callable[[], Any] | None = None
 
 
 async def run_provider_health_check(deps: HealthDeps) -> ProviderHealthStatus:
@@ -305,6 +310,11 @@ async def provider_health_loop(
                 await _maybe_await(deps.drain_retrievability_sink())
             except Exception as exc:  # never kill the health loop
                 logger.error("Retrievability sink drain failed: %s", exc)
+        if deps.drain_fbl is not None:
+            try:
+                await _maybe_await(deps.drain_fbl())
+            except Exception as exc:  # never kill the health loop
+                logger.error("FBL drain failed: %s", exc)
         status = await run_provider_health_check(deps)
         log_health(status)
         if stop_event is not None:

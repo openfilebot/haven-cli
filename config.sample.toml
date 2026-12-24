@@ -28,6 +28,12 @@ synapse_provider_ids = []
 synapse_exclude_provider_ids = []
 # Dedicated temp-CAR dir (default: <data_dir>/car-tmp); swept at daemon startup
 # synapse_car_temp_dir = ""
+# Resumable FBL uploads (>1 GiB files): every committed leaf is persisted in
+# fbl_progress.db (default: <data_dir>/fbl_progress.db) so retries/restarts
+# resume at the first missing leaf; leaves upload one copy each, this many
+# concurrently. Replication above one copy per leaf tops up afterwards.
+# fbl_progress_db_path = ""
+# fbl_leaf_concurrency = 3
 
 # VLM Analysis - Core Settings
 vlm_enabled = true

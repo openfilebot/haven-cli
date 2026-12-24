@@ -80,6 +80,11 @@ class PipelineManager:
         # cannot race over the (lock-free) sink.
         self._sink_drain: Optional[Any] = None
         self._sink_drain_lock = asyncio.Lock()
+        # FBL progress drain, bound the same way (UploadStep owns the
+        # store). Single-flighted under its own lock; requeued runs
+        # carry _fbl_requeue so process() does not drain again.
+        self._fbl_drain: Optional[Any] = None
+        self._fbl_drain_lock = asyncio.Lock()
     
     @property
     def steps(self) -> List[PipelineStep]:
@@ -106,6 +111,9 @@ class PipelineManager:
         drain = getattr(step, "drain_retrievability_sink", None)
         if callable(drain):
             self._sink_drain = drain
+        fbl_drain = getattr(step, "drain_fbl_progress", None)
+        if callable(fbl_drain):
+            self._fbl_drain = fbl_drain
         return self
 
     def register_steps(self, *steps: PipelineStep) -> "PipelineManager":
@@ -185,6 +193,60 @@ class PipelineManager:
                 requeued.append(dish)
             return requeued
 
+    async def drain_fbl_and_requeue(
+        self,
+        *,
+        exclude_source_path: str | None = None,
+        base_options: dict[str, Any] | None = None,
+        include_topup: bool = True,
+    ) -> list[dict[str, Any]]:
+        """Drain FBL progress once and requeue resumable uploads.
+
+        Mirrors ``drain_retrievability_sink_and_requeue``: single-flight
+        under ``_fbl_drain_lock`` so a health-tick drain and a kickoff
+        drain cannot interleave; requeued pipelines carry both
+        ``_fbl_requeue`` and ``_sink_requeue`` so neither drain recurses
+        from them. A descriptor for the triggering context's own path
+        is skipped (that run resumes the checkpoint itself). The drain
+        itself re-probes pending-verification leaves and tops up leaf
+        copies; requeueing only restarts the ordinary pipeline, whose
+        upload step resumes at the first missing leaf. Never raises.
+        """
+        if self._fbl_drain is None:
+            return []
+        async with self._fbl_drain_lock:
+            try:
+                descriptors = await self._fbl_drain(
+                    include_topup=include_topup)
+            except TypeError:
+                # Step drains predating the include_topup knob.
+                descriptors = await self._fbl_drain()
+            except Exception as exc:  # drain must never block a real job
+                logger.warning("FBL drain failed: %s", exc)
+                descriptors = []
+            requeued: list[dict[str, Any]] = []
+            for desc in descriptors or []:
+                path = desc.get("source_path") if isinstance(desc, dict) else None
+                if not path or path == exclude_source_path:
+                    continue
+                if not os.path.exists(path) and not os.path.exists(
+                        f"{path}.encrypted"):
+                    logger.warning(
+                        "FBL requeue skipped, source gone: %s", path)
+                    continue
+                logger.info(
+                    "FBL requeue: file=%s path=%s state=%s",
+                    str(desc.get("file_sha256", "?"))[:12], path,
+                    desc.get("state"))
+                await self.process(PipelineContext(
+                    source_path=Path(path),
+                    options={**(base_options or {}),
+                             "_fbl_requeue": True,
+                             "_sink_requeue": True},
+                ))
+                requeued.append(desc)
+            return requeued
+
     async def process(self, context: PipelineContext) -> PipelineResult:
         """Process a single video through the pipeline.
         
@@ -209,6 +271,17 @@ class PipelineManager:
                 exclude_video_path=context.video_path,
                 base_options=context.options,
                 consume_failure_budget=True,
+            )
+        # FBL twin of the sink drain: parked/resumable FBL uploads are
+        # re-probed, topped up, and requeued through the ordinary
+        # pipeline path (whose upload step resumes at the first missing
+        # leaf). Requeued runs carry _fbl_requeue + _sink_requeue, so
+        # neither drain recurses from them.
+        if not context.options.get("_fbl_requeue"):
+            await self.drain_fbl_and_requeue(
+                exclude_source_path=context.video_path,
+                base_options=context.options,
+                include_topup=False,
             )
 
         started_at = datetime.now(timezone.utc)

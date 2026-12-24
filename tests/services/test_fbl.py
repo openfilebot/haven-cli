@@ -170,7 +170,8 @@ class TestUploadStepFbl:
     def test_oversize_upload_splits_into_leaf_pieces(self, tmp_path):
         from haven_cli.pipeline.steps.upload_step import UploadStep
 
-        step = UploadStep(config={"network_mode": "testnet"})
+        step = UploadStep(config={"network_mode": "testnet",
+                                  "data_dir": str(tmp_path)})
         big = tmp_path / "big.bin"
         big.write_bytes(b"z" * 10_000)
         # Shrink the gate and the leaf size so the multi-piece path runs
@@ -208,7 +209,8 @@ class TestUploadStepFbl:
              patch.object(aol_fbl, "plan_leaves", lambda total, leaf_size=4096: real_plan(total, 4096)):
             result = asyncio.run(
                 step._upload_to_filecoin(
-                    str(big), {"data_set_id": 1, "wait_for_deal": False}, None, on_progress
+                    str(big), {"data_set_id": 1, "wait_for_deal": False,
+                               "data_dir": str(tmp_path)}, None, on_progress
                 )
             )
 
@@ -225,6 +227,567 @@ class TestUploadStepFbl:
             [(p["length"], cid_str_to_bytes(p["cid"])) for p in result["leaf_pieces"]]
         )
         assert result["root_cid"] == cid_bytes_to_str(root)
+
+
+def _payload(nbytes: int) -> bytes:
+    out = bytearray()
+    counter = 0
+    while len(out) < nbytes:
+        out += hashlib.sha256(f"leaf-seed-{counter}".encode()).digest()
+        counter += 1
+    return bytes(out[:nbytes])
+
+
+class _FakeFblBridge:
+    """Programmable synapse fake for resumable-FBL scenarios.
+
+    Leaves are identified by content (the fake unwraps the single-block
+    CAR exactly like the real wrapper). Failure plans raise the queued
+    exceptions on successive attempts for a leaf / the manifest.
+    """
+
+    def __init__(self, payload: bytes, leaf_size: int = 4096,
+                 providers=(2, 9)):
+        self.providers = list(providers)
+        self.leaf_index_by_content = {}
+        idx = 0
+        for off in range(0, len(payload), leaf_size):
+            self.leaf_index_by_content[payload[off:off + leaf_size]] = idx
+            idx += 1
+        self.uploads = []
+        self.committed_pieces: set[str] = set()
+        self.serving_pieces: set[str] = set()
+        self.fail_plan: dict[int, list[Exception]] = {}
+        self.manifest_fail: list[Exception] = []
+        self.empty_copies_once: set[int] = set()
+        self.nonserving_once: set[int] = set()
+        self.verify_unknown_pieces: set[str] = set()
+        self.delays: dict[int, float] = {}
+        self.inflight = 0
+        self.max_inflight = 0
+        self.completions: list[tuple[str, int | None]] = []
+
+    def leaf_piece(self, idx: int) -> str:
+        for content, i in self.leaf_index_by_content.items():
+            if i == idx:
+                return _piece_cid(content)
+        raise KeyError(idx)
+
+    def uploads_for(self, kind: str, idx: int | None = None):
+        return [u for u in self.uploads
+                if u["kind"] == kind and (idx is None or u["index"] == idx)]
+
+    async def __call__(self, method, params, **kwargs):
+        if method == "synapse.connect":
+            return None
+        if method == "synapse.listProviders":
+            piece = params.get("pieceCid")
+            if piece and piece in self.verify_unknown_pieces:
+                raise RuntimeError("RPC request failed")
+            rows = []
+            for p in self.providers:
+                row = {"providerId": str(p),
+                       "serviceUrl": "https://sp.example", "reachable": True}
+                if piece:
+                    row["rangeCapable"] = piece in self.serving_pieces
+                rows.append(row)
+            return {"providers": rows}
+        if method == "synapse.verifyPieceRetrieval":
+            piece = params["pieceCid"]
+            if piece in self.verify_unknown_pieces:
+                raise RuntimeError("FOC retrieval probe failed: HTTP 503")
+            if piece in self.serving_pieces:
+                return {"retrievable": True}
+            raise RuntimeError("FOC retrieval probe failed: HTTP 404")
+        if method != "synapse.upload":
+            raise AssertionError(method)
+        self.inflight += 1
+        self.max_inflight = max(self.max_inflight, self.inflight)
+        try:
+            pinned = [int(x) for x in params.get("providerIds") or []]
+            provider = pinned[0] if pinned else 7
+            with open(params["filePath"], "rb") as fh:
+                data = fh.read()
+            from haven_cli.crypto.car_extract import extract_car_bytes
+
+            raw = extract_car_bytes(data)
+            is_manifest = str(params["filePath"]).endswith("manifest.car")
+            idx = None if is_manifest else self.leaf_index_by_content.get(raw)
+            self.uploads.append({
+                "kind": "manifest" if is_manifest else "leaf",
+                "index": idx, "provider": provider,
+                "copies": params.get("copies"), "providerIds": pinned,
+                "piece": _piece_cid(raw),
+            })
+            if idx is not None and idx in self.delays:
+                await asyncio.sleep(self.delays[idx])
+            if is_manifest:
+                if self.manifest_fail:
+                    raise self.manifest_fail.pop(0)
+                piece = _piece_cid(raw)
+                self.committed_pieces.add(piece)
+                self.serving_pieces.add(piece)
+                self.completions.append(("manifest", None))
+                return {"cid": cid_bytes_to_str(raw_leaf_cid_bytes(raw)),
+                        "pieceCid": piece, "complete": True,
+                        "copies": [{"dataSetId": "42",
+                                    "providerId": str(provider),
+                                    "rangeCapable": True}],
+                        "catalogOwner": "0xb24ca10fb6907a2d94b0dc5dbea6b5e379d19ffd"}
+            assert idx is not None, f"unknown leaf content {raw[:16]!r}"
+            fails = self.fail_plan.get(idx)
+            if fails:
+                raise fails.pop(0)
+            piece = _piece_cid(raw)
+            self.committed_pieces.add(piece)
+            if idx in self.nonserving_once:
+                self.nonserving_once.discard(idx)
+            else:
+                self.serving_pieces.add(piece)
+            self.completions.append(("leaf", idx))
+            if idx in self.empty_copies_once:
+                self.empty_copies_once.discard(idx)
+                self.serving_pieces.add(piece)
+                return {"cid": cid_bytes_to_str(raw_leaf_cid_bytes(raw)),
+                        "pieceCid": piece, "complete": False, "copies": []}
+            return {"cid": cid_bytes_to_str(raw_leaf_cid_bytes(raw)),
+                    "pieceCid": piece, "complete": True,
+                    "copies": [{"dataSetId": "42",
+                                "providerId": str(provider),
+                                "rangeCapable": True}],
+                    "catalogOwner": "0xb24ca10fb6907a2d94b0dc5dbea6b5e379d19ffd"}
+        finally:
+            self.inflight -= 1
+
+
+def _run_fbl(tmp_path, bridge: _FakeFblBridge, payload: bytes, **overrides):
+    """One full _upload_to_filecoin run with a fresh step (fresh locks /
+    store connections), sharing the tmp data dir across runs — the
+    daemon-restart shape."""
+    from haven_cli.pipeline.steps.upload_step import UploadStep
+
+    import haven_aol.fbl as aol_fbl
+
+    real_plan = aol_fbl.plan_leaves
+    step = UploadStep(config={"network_mode": "testnet",
+                              "data_dir": str(tmp_path)})
+    step._fbl_retry_backoffs = (0.0, 0.0, 0.0, 0.0)
+    big = tmp_path / "big.bin"
+    big.write_bytes(payload)
+
+    async def on_progress(stage, percent, bytes_uploaded=0, total_bytes=0):
+        pass
+
+    config = {"data_set_id": 1, "wait_for_deal": False,
+              "data_dir": str(tmp_path), "synapse_copies": 7,
+              "synapse_min_copies": 1}
+    config.update(overrides)
+    import inspect
+
+    side_effect = bridge if inspect.iscoroutinefunction(bridge) \
+        else bridge.__call__
+    with patch.object(step, "_js_call_with_retry",
+                      new=AsyncMock(side_effect=side_effect)), \
+         patch("haven_cli.services.fbl.fbl_required",
+               lambda size, enc=False: True), \
+         patch.object(aol_fbl, "plan_leaves",
+                      lambda total, leaf_size=4096: real_plan(total, 4096)):
+        return asyncio.run(step._upload_to_filecoin(
+            str(big), config, None, on_progress))
+
+
+def _fbl_store(tmp_path):
+    from haven_cli.services.fbl_progress import FblProgressStore
+
+    return FblProgressStore(tmp_path / "fbl_progress.db")
+
+
+def _reputation(tmp_path):
+    from haven_cli.services.reputation import ReputationStore
+
+    return ReputationStore(tmp_path / "reputation.db")
+
+
+class TestUploadStepFblResumable:
+    def test_transport_failure_resumes_at_first_missing_leaf(self, tmp_path):
+        payload = _payload(5 * 4096)
+        bridge = _FakeFblBridge(payload)
+        # Leaf 2 transport-fails every attempt of run 1 (budget of 5).
+        bridge.fail_plan[2] = [RuntimeError("RPC request failed")] * 10
+
+        with pytest.raises(RuntimeError):
+            _run_fbl(tmp_path, bridge, payload)
+
+        store = _fbl_store(tmp_path)
+        sha = store.resumable_uploads()[0]["file_sha256"]
+        assert store.missing_leaf_indexes(sha) == [2]
+        leaf2 = [l for l in store.leaves(sha) if l["leaf_index"] == 2][0]
+        assert leaf2["attempts"] == 5 and leaf2["strikes"] == 0
+        assert bridge.uploads_for("manifest") == []
+        store.close()
+        # Transport errors record no provider *failure* outcomes
+        # (successful leaves legitimately record successes).
+        rep = _reputation(tmp_path)
+        for pid in (2, 9):
+            row = rep._row(pid)
+            assert row is None or row[1] == 0, (pid, row)
+        rep.close()
+
+        bridge.fail_plan.clear()
+        uploads_before = len(bridge.uploads)
+        result = _run_fbl(tmp_path, bridge, payload)
+
+        # Run 2 uploads ONLY leaf 2 + manifest; leaves 0/1/3/4 untouched.
+        run2 = bridge.uploads[uploads_before:]
+        assert [(u["kind"], u["index"]) for u in run2] == [
+            ("leaf", 2), ("manifest", None)]
+        assert len(bridge.uploads_for("leaf", 0)) == 1
+        assert result["layout"] == FBL_LAYOUT_ID
+        assert len(result["leaf_pieces"]) == 5
+
+    def test_resumed_root_matches_uninterrupted_run(self, tmp_path):
+        payload = _payload(5 * 4096)
+        bridge = _FakeFblBridge(payload)
+        bridge.fail_plan[3] = [RuntimeError("RPC request failed")] * 10
+        with pytest.raises(RuntimeError):
+            _run_fbl(tmp_path, bridge, payload)
+        bridge.fail_plan.clear()
+        resumed = _run_fbl(tmp_path, bridge, payload)
+
+        clean_dir = tmp_path / "clean"
+        clean_dir.mkdir()
+        clean = _run_fbl(clean_dir, _FakeFblBridge(payload), payload)
+        assert resumed["root_cid"] == clean["root_cid"]
+        assert resumed["leaf_pieces"] == clean["leaf_pieces"]
+
+    def test_failure_after_last_leaf_retries_manifest_only(self, tmp_path):
+        payload = _payload(4 * 4096)
+        bridge = _FakeFblBridge(payload)
+        bridge.manifest_fail = [RuntimeError("RPC request failed")] * 10
+        with pytest.raises(RuntimeError):
+            _run_fbl(tmp_path, bridge, payload)
+        assert len(bridge.uploads_for("leaf")) == 4
+        assert len(bridge.uploads_for("manifest")) == 5  # per-run budget
+
+        bridge.manifest_fail.clear()
+        result = _run_fbl(tmp_path, bridge, payload)
+        assert len(bridge.uploads_for("leaf")) == 4  # leaves never re-done
+        assert len(bridge.uploads_for("manifest")) == 6
+        assert result["manifest_piece_cid"] == result["piece_cid"]
+
+    def test_payment_error_records_no_provider_outcome(self, tmp_path):
+        payload = _payload(4 * 4096)
+        bridge = _FakeFblBridge(payload)
+        bridge.fail_plan[1] = [RuntimeError(
+            "depositWithPermitAndApproveOperator reverted: "
+            "EIP2612: invalid signature")] * 10
+        with pytest.raises(RuntimeError):
+            _run_fbl(tmp_path, bridge, payload)
+
+        rep = _reputation(tmp_path)
+        for pid in bridge.providers:
+            row = rep._row(pid)
+            assert row is None or row[1] == 0, (pid, row)
+        rep.close()
+        store = _fbl_store(tmp_path)
+        sha = store.resumable_uploads()[0]["file_sha256"]
+        assert store.get_upload(sha)["last_error_class"] == "payment_wallet"
+        leaf1 = [l for l in store.leaves(sha) if l["leaf_index"] == 1][0]
+        assert leaf1["attempts"] == 5 and leaf1["strikes"] == 0
+        store.close()
+
+    def test_provider_store_probe_finds_piece_before_recording_failure(
+            self, tmp_path):
+        payload = _payload(4 * 4096)
+        bridge = _FakeFblBridge(payload)
+        bridge.empty_copies_once.add(1)  # copies=[] but SP 9 serves it
+        result = _run_fbl(tmp_path, bridge, payload)
+        assert result["layout"] == FBL_LAYOUT_ID
+        rep = _reputation(tmp_path)
+        # The serving provider was credited via the probe, not blamed:
+        # zero failure outcomes anywhere.
+        for pid in bridge.providers:
+            row = rep._row(pid)
+            assert row is None or row[1] == 0, (pid, row)
+        rep.close()
+        store = _fbl_store(tmp_path)
+        sha = _sha_of(payload)
+        leaf1 = [l for l in store.leaves(sha) if l["leaf_index"] == 1][0]
+        assert leaf1["attempts"] == 1 and leaf1["strikes"] == 0
+        assert leaf1["state"] == "verified"
+        store.close()
+
+    def test_second_strike_moves_leaf_to_another_provider(self, tmp_path):
+        payload = _payload(3 * 4096)
+        bridge = _FakeFblBridge(payload, providers=(9, 2))
+        rep = _reputation(tmp_path)
+        for _ in range(5):
+            rep.record_outcome(9, success=True)  # SP 9 picked first
+        rep.close()
+        # Fail only when the leaf is pinned to provider 9; provider 2 works.
+        orig = bridge.__call__
+
+        async def gated(method, params, **kw):
+            if method == "synapse.upload" and \
+                    [int(x) for x in params.get("providerIds") or []] == [9]:
+                with open(params["filePath"], "rb") as fh:
+                    data = fh.read()
+                from haven_cli.crypto.car_extract import extract_car_bytes
+
+                if bridge.leaf_index_by_content.get(
+                        extract_car_bytes(data)) == 0:
+                    bridge.uploads.append({
+                        "kind": "leaf", "index": 0, "provider": 9,
+                        "copies": params.get("copies"), "providerIds": [9],
+                        "piece": None})
+                    raise RuntimeError("SP 9 failed to store piece")
+            return await orig(method, params, **kw)
+
+        bridge.fail_plan.clear()
+        result = _run_fbl(tmp_path, gated, payload)
+        assert result["layout"] == FBL_LAYOUT_ID
+        leaf0_providers = [u["provider"] for u in bridge.uploads_for("leaf", 0)]
+        assert leaf0_providers == [9, 9, 2]  # two strikes, then moved
+        rep = _reputation(tmp_path)
+        # Two unverified failures were recorded against SP 9 (concurrent
+        # successes by other leaves may have reset its quarantine state,
+        # so assert the failure evidence, not the quarantine flag).
+        row9 = rep._row(9)
+        assert row9 is not None and row9[1] >= 1
+        rep.close()
+
+    def test_every_leaf_is_one_copy_to_one_provider(self, tmp_path):
+        payload = _payload(4 * 4096)
+        bridge = _FakeFblBridge(payload)
+        _run_fbl(tmp_path, bridge, payload)
+        assert bridge.uploads  # sanity
+        for u in bridge.uploads:
+            assert u["copies"] == 1, u
+            assert len(u["providerIds"]) == 1, u
+
+    def test_three_workers_persist_out_of_order_completions(self, tmp_path):
+        payload = _payload(6 * 4096)
+        bridge = _FakeFblBridge(payload)
+        bridge.delays = {0: 0.30, 1: 0.20, 2: 0.10, 3: 0.05, 4: 0.02, 5: 0.0}
+        result = _run_fbl(tmp_path, bridge, payload)
+        leaf_completions = [i for kind, i in bridge.completions
+                            if kind == "leaf"]
+        assert leaf_completions != sorted(leaf_completions)  # out of order
+        assert bridge.max_inflight == 3
+        # ...yet the ordered leaf list and root are exactly index order.
+        assert [p["length"] for p in result["leaf_pieces"]] == [4096] * 6
+        from haven_aol.fbl import encode_root
+
+        root, _blocks = encode_root(
+            [(p["length"], cid_str_to_bytes(p["cid"]))
+             for p in result["leaf_pieces"]])
+        assert result["root_cid"] == cid_bytes_to_str(root)
+
+    def test_pending_verification_resumes_without_reupload(self, tmp_path):
+        payload = _payload(3 * 4096)
+        bridge = _FakeFblBridge(payload)
+        piece1 = bridge.leaf_piece(1)
+        bridge.verify_unknown_pieces.add(piece1)
+        with pytest.raises(RuntimeError):
+            _run_fbl(tmp_path, bridge, payload)
+        store = _fbl_store(tmp_path)
+        sha = store.resumable_uploads()[0]["file_sha256"]
+        assert store.unverified_leaf_indexes(sha) == [1]
+        assert store.missing_leaf_indexes(sha) == []
+        store.close()
+
+        # Probe path heals: leaf 1 verifies by re-probe, never re-uploads.
+        bridge.verify_unknown_pieces.discard(piece1)
+        bridge.serving_pieces.add(piece1)
+        result = _run_fbl(tmp_path, bridge, payload)
+        assert result["layout"] == FBL_LAYOUT_ID
+        assert len(bridge.uploads_for("leaf", 1)) == 1
+
+    def test_committed_but_unserved_leaf_reuploads_elsewhere(self, tmp_path):
+        payload = _payload(3 * 4096)
+        bridge = _FakeFblBridge(payload)
+        bridge.nonserving_once.add(0)
+        result = _run_fbl(tmp_path, bridge, payload)
+        assert result["layout"] == FBL_LAYOUT_ID
+        assert len(bridge.uploads_for("leaf", 0)) == 2
+
+    def test_insufficient_balance_permanent_without_consuming_attempts(
+            self, tmp_path):
+        from haven_cli.pipeline.results import ErrorCategory
+        from haven_cli.pipeline.steps.upload_step import UploadStep
+
+        payload = _payload(3 * 4096)
+        bridge = _FakeFblBridge(payload)
+        bridge.fail_plan[0] = [RuntimeError(
+            "Actor balance less than needed 0.001 < 0.07")] * 3
+        step = UploadStep(config={"network_mode": "testnet"})
+        with pytest.raises(RuntimeError) as excinfo:
+            _run_fbl(tmp_path, bridge, payload)
+        assert step._categorize_error(excinfo.value) == ErrorCategory.PERMANENT
+        store = _fbl_store(tmp_path)
+        sha = store.resumable_uploads()[0]["file_sha256"]
+        assert store.get_upload(sha)["last_error_class"] == "permanent"
+        assert all((l["attempts"] or 0) == 0 for l in store.leaves(sha))
+        store.close()
+
+
+def _sha_of(payload: bytes) -> str:
+    return hashlib.sha256(payload).hexdigest()
+
+
+class TestFblDrainWiring:
+    def test_manager_requeues_resumable_uploads_only(self, tmp_path):
+        from types import SimpleNamespace
+
+        from haven_cli.pipeline.manager import PipelineManager
+
+        existing = tmp_path / "video.mp4"
+        existing.write_bytes(b"x")
+        manager = PipelineManager()
+        step = SimpleNamespace(
+            drain_fbl_progress=AsyncMock(return_value=[
+                {"file_sha256": "a" * 64, "source_path": str(existing),
+                 "state": "parked"},
+                {"file_sha256": "b" * 64,
+                 "source_path": str(tmp_path / "gone.mp4"),
+                 "state": "parked"},
+            ]))
+        manager.register_step(step)
+        manager.process = AsyncMock()
+
+        requeued = asyncio.run(manager.drain_fbl_and_requeue())
+        assert len(requeued) == 1
+        ctx = manager.process.await_args.args[0]
+        assert ctx.options["_fbl_requeue"] is True
+        assert ctx.options["_sink_requeue"] is True
+        assert str(ctx.source_path) == str(existing)
+
+    def test_manager_drain_excludes_triggering_path(self, tmp_path):
+        from types import SimpleNamespace
+
+        from haven_cli.pipeline.manager import PipelineManager
+
+        existing = tmp_path / "video.mp4"
+        existing.write_bytes(b"x")
+        manager = PipelineManager()
+        manager.register_step(SimpleNamespace(
+            drain_fbl_progress=AsyncMock(return_value=[
+                {"file_sha256": "a" * 64, "source_path": str(existing),
+                 "state": "parked"}])))
+        manager.process = AsyncMock()
+        requeued = asyncio.run(manager.drain_fbl_and_requeue(
+            exclude_source_path=str(existing)))
+        assert requeued == []
+        manager.process.assert_not_awaited()
+
+    def test_health_loop_calls_fbl_drain(self):
+        from haven_cli.daemon.provider_health import (
+            HealthDeps,
+            provider_health_loop,
+        )
+
+        async def run():
+            stop = asyncio.Event()
+            calls = []
+
+            async def fake_drain():
+                calls.append(1)
+                stop.set()
+
+            deps = HealthDeps(
+                lookup_latest=lambda: None,
+                probe=AsyncMock(),
+                drain_fbl=fake_drain,
+            )
+            await provider_health_loop(deps, interval_seconds=60,
+                                       stop_event=stop, initial_delay=0)
+            return calls
+
+        assert asyncio.run(run()) == [1]
+
+    def test_drain_reprobes_pending_verification_and_returns_descriptor(
+            self, tmp_path):
+        from haven_cli.pipeline.steps.upload_step import UploadStep
+        from haven_cli.services.fbl_progress import FblProgressStore
+
+        payload = _payload(2 * 4096)
+        video = tmp_path / "video.mp4"
+        video.write_bytes(payload)
+        sha = _sha_of(payload)
+        store = FblProgressStore(tmp_path / "fbl_progress.db")
+        store.get_or_create_upload(
+            file_sha256=sha, file_size=len(payload), leaf_size=4096,
+            leaf_count=2, source_path=str(video))
+        for idx in range(2):
+            chunk = payload[idx * 4096:(idx + 1) * 4096]
+            store.record_leaf_committed(
+                sha, idx,
+                leaf_cid=cid_bytes_to_str(raw_leaf_cid_bytes(chunk)),
+                piece_cid=_piece_cid(chunk), provider_id=2,
+                data_set_id="42", leaf_offset=idx * 4096,
+                leaf_length=len(chunk))
+        store.record_leaf_pending_verification(sha, 1)
+        store.set_state(sha, "parked", error="boom",
+                        error_class="transport_unknown")
+        store.close()
+
+        bridge = _FakeFblBridge(payload)
+        bridge.serving_pieces.update(
+            {bridge.leaf_piece(0), bridge.leaf_piece(1)})
+        step = UploadStep(config={"network_mode": "testnet",
+                                  "data_dir": str(tmp_path)})
+        with patch.object(step, "_js_call_with_retry",
+                          new=AsyncMock(side_effect=bridge.__call__)):
+            descriptors = asyncio.run(step.drain_fbl_progress())
+
+        assert [d["source_path"] for d in descriptors] == [str(video)]
+        store = FblProgressStore(tmp_path / "fbl_progress.db")
+        assert store.unverified_leaf_indexes(sha) == []
+        store.close()
+
+    def test_drain_tops_up_leaf_copies_toward_target(self, tmp_path):
+        from haven_cli.pipeline.steps.upload_step import UploadStep
+        from haven_cli.services.fbl_progress import FblProgressStore
+
+        payload = _payload(2 * 4096)
+        video = tmp_path / "video.mp4"
+        video.write_bytes(payload)
+        sha = _sha_of(payload)
+        store = FblProgressStore(tmp_path / "fbl_progress.db")
+        store.get_or_create_upload(
+            file_sha256=sha, file_size=len(payload), leaf_size=4096,
+            leaf_count=2, source_path=str(video))
+        for idx in range(2):
+            chunk = payload[idx * 4096:(idx + 1) * 4096]
+            store.record_leaf_committed(
+                sha, idx,
+                leaf_cid=cid_bytes_to_str(raw_leaf_cid_bytes(chunk)),
+                piece_cid=_piece_cid(chunk), provider_id=2,
+                data_set_id="42", leaf_offset=idx * 4096,
+                leaf_length=len(chunk))
+            store.record_leaf_verified(sha, idx)
+            store.record_leaf_copy(
+                sha, idx, piece_cid=_piece_cid(chunk), provider_id=2,
+                data_set_id="42", range_capable=True)
+        store.set_state(sha, "completed")
+        store.close()
+
+        bridge = _FakeFblBridge(payload)
+        step = UploadStep(config={"network_mode": "testnet",
+                                  "data_dir": str(tmp_path),
+                                  "synapse_copies": 2})
+        with patch.object(step, "_js_call_with_retry",
+                          new=AsyncMock(side_effect=bridge.__call__)):
+            descriptors = asyncio.run(step.drain_fbl_progress())
+
+        assert descriptors == []  # completed uploads are not requeued
+        assert len(bridge.uploads_for("leaf")) == 2  # one top-up per leaf
+        store = FblProgressStore(tmp_path / "fbl_progress.db")
+        try:
+            assert store.leaf_copy_counts(sha) == {0: 2, 1: 2}
+            assert store.uploads_needing_topup(2) == []
+        finally:
+            store.close()
 
 
 class TestIngestNoLongerRejectsOversize:

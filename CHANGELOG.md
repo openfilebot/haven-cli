@@ -6,6 +6,29 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
+### Added
+- **Resumable FBL uploads** (`FBL_RESUMABLE_UPLOAD_IMPLEMENTATION_PLAN.md`):
+  oversize (>1 GiB) files no longer restart at leaf 0 on every failure.
+  Every committed leaf is persisted immediately in a dedicated SQLite
+  progress store (`<data_dir>/fbl_progress.db`, keyed by the SHA-256 of
+  the stored bytes; fail-open to in-memory when the DB is unusable), leaves
+  upload through a 3-worker pool at exactly one copy to one
+  reputation-picked provider each with per-leaf retry (5 attempts/run,
+  10/30/90/240s backoff), tri-state probing, two-strike provider rotation,
+  and error classification (transport/payment/disk errors record zero
+  provider outcomes); exhausted files park in `parked` state instead of
+  terminally failing. The manifest uploads once, is persisted immediately,
+  and is re-probed/reused on resume. A drain on the provider-health tick
+  (and pipeline kickoff, top-up excluded) and at daemon startup re-probes
+  `pending_verification` leaves, requeues resumable uploads through the
+  ordinary pipeline, drops checkpoints older than 30 days, and tops up
+  leaf copies toward `synapse_copies` round by round; files report
+  `replication_degraded` until every leaf reaches target. The JS wrapper
+  caches the Filecoin Pay runway + readiness preflight per
+  wallet/network/gate/provider sequence (30-min sliding TTL), invalidating
+  on any payment-class failure so a permit is never reused after one.
+  New config: `fbl_progress_db_path`, `fbl_leaf_concurrency` (default 3).
+
 ### Changed
 - **js-runtime**: migrate `js-services/` and Python JS runtime discovery from
   Deno to Node.js (`>= 22.6.0`, `--experimental-strip-types`), eliminating the

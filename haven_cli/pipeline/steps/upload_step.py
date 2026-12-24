@@ -99,6 +99,20 @@ FINALIZING_PERCENT = 95            # Post-network finalization at 95%
 COMPLETION_PERCENT = 100           # Complete at 100%
 
 
+class _FblRunAborted(RuntimeError):
+    """An FBL leaf failure that aborting the run (disk full / permanent).
+
+    Carries its error class so ``_upload_fbl`` parks the checkpoint with
+    the right classification before the step-level permanent/transient
+    handling takes over. The message preserves the underlying error text
+    (balance patterns must survive wrapping for ``_categorize_error``).
+    """
+
+    def __init__(self, message: str, error_class: str):
+        super().__init__(message)
+        self.error_class = error_class
+
+
 class _RetrievabilityNotConfirmed(RuntimeError):
     """Raised when a Filecoin piece never becomes retrievable (item 9).
 
@@ -188,6 +202,14 @@ class UploadStep(ConditionalStep):
         super().__init__(config=config)
         self._job_id: Optional[int] = None
         self._start_time: Optional[float] = None
+        # FBL resumable-upload knobs (plan §3/§4): per-file locks so a
+        # drain requeue can never race the run that parked the file, the
+        # per-run leaf attempt budget, and its backoff ladder. Tests
+        # shrink the backoffs to zero.
+        self._fbl_locks: Dict[str, asyncio.Lock] = {}
+        self._fbl_leaf_max_attempts = 5
+        self._fbl_retry_backoffs = (10.0, 30.0, 90.0, 240.0)
+        self._fbl_topup_max_units_per_drain = 10
         from haven_cli.services.retrievability_sink import RetrievabilitySink
 
         self._sink = RetrievabilitySink(
@@ -919,6 +941,9 @@ class UploadStep(ConditionalStep):
                 synapse_value("synapse_upload_batches", 3) or 3),
             "data_dir": self._config.get("data_dir"),
             "reputation_db_path": self._config.get("reputation_db_path"),
+            "fbl_progress_db_path": synapse_value("fbl_progress_db_path", "") or "",
+            "fbl_leaf_concurrency": int(
+                synapse_value("fbl_leaf_concurrency", 3) or 3),
             "rpc_url": rpc_url,
             "network_mode": filecoin_mode,
         }
@@ -987,6 +1012,42 @@ class UploadStep(ConditionalStep):
         base = Path(str(data_dir)) if data_dir else Path.cwd()
         return base / "retrievability_sink.db"
 
+    def _pipeline_value(self, name: str, default: Any = None,
+                        config: Optional[Dict[str, Any]] = None) -> Any:
+        """Resolve a pipeline knob from the passed config, then this
+        step's flat config, then its nested ``pipeline`` section (the
+        daemon passes HavenConfig.__dict__ with synapse_*/fbl_* nested)."""
+        if config is not None:
+            value = config.get(name)
+            if value is not None:
+                return value
+        value = self._config.get(name)
+        if value is not None:
+            return value
+        nested = self._config.get("pipeline")
+        if isinstance(nested, dict):
+            return nested.get(name, default)
+        if nested is not None:
+            return getattr(nested, name, default)
+        return default
+
+    def _fbl_progress_store(self, config: Optional[Dict[str, Any]] = None):
+        """Open the FBL progress store (data_dir/fbl_progress.db).
+
+        Resolution mirrors ``_reputation_store``: an explicit
+        ``fbl_progress_db_path`` wins, else ``<data_dir>/fbl_progress.db``.
+        """
+        from haven_cli.services.fbl_progress import FblProgressStore
+
+        cfg = config or {}
+        raw = (cfg.get("fbl_progress_db_path")
+               or self._pipeline_value("fbl_progress_db_path", None, cfg))
+        if raw:
+            return FblProgressStore(Path(str(raw)))
+        data_dir = cfg.get("data_dir") or self._config.get("data_dir")
+        base = Path(str(data_dir)) if data_dir else Path.cwd()
+        return FblProgressStore(base / "fbl_progress.db")
+
     async def drain_retrievability_sink(
         self, *, consume_failure_budget: bool = True,
     ) -> List[Any]:
@@ -1054,6 +1115,295 @@ class UploadStep(ConditionalStep):
                 except Exception:
                     pass
         return flipped
+
+    async def drain_fbl_progress(
+        self, *, include_topup: bool = True,
+    ) -> List[Dict[str, Any]]:
+        """One FBL drain iteration; returns requeue descriptors.
+
+        Services the FBL progress store the way the retrievability sink
+        drain services dishes (plan §6): checkpoints older than 30 days
+        are dropped, ``pending_verification`` leaves are re-probed
+        (transport unknowns consume nothing; definitive misses discard
+        the commitment so the leaf re-uploads elsewhere), parked /
+        in-progress uploads are returned for pipeline requeue, and
+        completed uploads below the copy target are topped up per leaf
+        (bounded per drain). Never raises: a drain failure must not
+        block the job or health tick that triggered it.
+        """
+        store = None
+        rep_store = None
+        try:
+            store = self._fbl_progress_store(self._config)
+            dropped = store.prune_expired()
+            if dropped:
+                logger.warning(
+                    "FBL drain: dropped %d expired checkpoint(s) (30d cap)",
+                    dropped)
+            network_mode = str(
+                self._config.get("network_mode", "testnet"))
+            try:
+                rep_store = self._reputation_store(self._config)
+            except Exception:
+                rep_store = None
+
+            # Best-effort connect so probes work on a fresh bridge.
+            try:
+                rpc_url = self._config.get("filecoin_rpc_url") or (
+                    get_network_config(network_mode).filecoin_rpc_url)
+                await self._js_call_with_retry(
+                    "synapse.connect",
+                    {"rpcUrl": rpc_url, "networkMode": network_mode},
+                    timeout=120.0, max_retries=1)
+            except Exception as exc:
+                logger.debug("FBL drain connect skipped/failed: %s", exc)
+
+            # 1. Re-probe pending_verification leaves of resumable uploads.
+            for up in store.resumable_uploads():
+                sha = str(up["file_sha256"])
+                rows = {int(r["leaf_index"]): r for r in store.leaves(sha)}
+                for idx in store.unverified_leaf_indexes(sha):
+                    row = rows.get(idx)
+                    if not row or not row.get("piece_cid"):
+                        continue
+                    verdict = await self._probe_leaf_piece(
+                        str(row["piece_cid"]), row.get("provider_id"),
+                        network_mode)
+                    if verdict is True:
+                        store.record_leaf_verified(sha, idx)
+                        self._record_fbl_provider_success(
+                            rep_store, row.get("provider_id"),
+                            str(row["piece_cid"]), row.get("data_set_id"),
+                            True)
+                        logger.info(
+                            "FBL drain: leaf %s of %s now verified (%s)",
+                            idx, sha[:12], row["piece_cid"])
+                    elif verdict is False:
+                        logger.warning(
+                            "FBL drain: leaf %s of %s definitively "
+                            "missing on provider %s; commitment "
+                            "discarded for re-upload",
+                            idx, sha[:12], row.get("provider_id"))
+                        self._record_fbl_provider_failure(
+                            rep_store, row.get("provider_id"))
+                        store.discard_leaf(sha, idx)
+                    # None (transport unknown) consumes nothing.
+
+            # 2. Requeue descriptors for resumable uploads.
+            requeue: List[Dict[str, Any]] = []
+            for up in store.resumable_uploads():
+                path = up.get("source_path")
+                if not path:
+                    logger.warning(
+                        "FBL drain: checkpoint %s has no source path; "
+                        "cannot requeue", str(up["file_sha256"])[:12])
+                    continue
+                requeue.append({
+                    "file_sha256": str(up["file_sha256"]),
+                    "source_path": str(path),
+                    "video_id": up.get("video_id"),
+                    "state": up.get("state"),
+                })
+
+            # 3. Per-leaf top-up of completed uploads (bounded/drain).
+            # Kickoff drains pass include_topup=False: top-up units take
+            # minutes each and must never delay the job that triggered
+            # the drain; the hourly health tick owns top-up.
+            try:
+                target = int(self._pipeline_value("synapse_copies", 1)
+                             or 1)
+            except (TypeError, ValueError):
+                target = 1
+            if include_topup and target > 1:
+                units = await self._top_up_fbl_leaves(
+                    store, target=target, network_mode=network_mode,
+                    rep_store=rep_store)
+                if units:
+                    logger.info(
+                        "FBL drain: topped up %d leaf copie(s) toward "
+                        "target=%d", units, target)
+            return requeue
+        except Exception as exc:  # never block the triggering tick/job
+            logger.warning("FBL drain failed: %s", exc)
+            return []
+        finally:
+            if rep_store is not None:
+                try:
+                    rep_store.close()
+                except Exception:
+                    pass
+            if store is not None:
+                try:
+                    store.close()
+                except Exception:
+                    pass
+
+    async def _top_up_fbl_leaves(self, store: Any, *, target: int,
+                                 network_mode: str,
+                                 rep_store: Any) -> int:
+        """Add missing copies per leaf for completed FBL uploads.
+
+        Each unit re-slices one leaf from the recorded stored bytes —
+        validated against the recorded leaf CID before any upload, so a
+        source that no longer matches (re-encrypted plaintext, wasted
+        ciphertext) is skipped, never uploaded wrong. Bounded to
+        ``_fbl_topup_max_units_per_drain`` units per drain call; later
+        ticks continue round by round. Returns units attempted.
+        """
+        import tempfile
+
+        needing = store.uploads_needing_topup(target)
+        if not needing:
+            return 0
+        pinned = [int(p) for p in (
+            self._pipeline_value("synapse_provider_ids", []) or [])]
+        candidates = pinned or await self._list_provider_candidates(
+            {"network_mode": network_mode})
+        if not candidates:
+            logger.warning(
+                "FBL top-up: no provider candidates; skipping %d upload(s)",
+                len(needing))
+            return 0
+        exclude_global = {
+            int(p) for p in
+            (self._pipeline_value("synapse_exclude_provider_ids", [])
+             or [])}
+        exclude_global |= {
+            int(p) for p in
+            (getattr(self, "_non_public_provider_ids", set()) or set())}
+        max_units = max(1, int(self._fbl_topup_max_units_per_drain))
+        units = 0
+        tmpdir = tempfile.mkdtemp(prefix="haven-fbl-topup-")
+        try:
+            for up in needing:
+                if units >= max_units:
+                    break
+                sha = str(up["file_sha256"])
+                source_path = str(up.get("source_path") or "")
+                # Stored bytes: the ciphertext sibling when encryption
+                # produced one, else the recorded path itself. Every
+                # candidate is CID-validated per leaf below.
+                stored_candidates = [
+                    p for p in (f"{source_path}.encrypted", source_path)
+                    if p and os.path.exists(p)]
+                if not stored_candidates:
+                    logger.warning(
+                        "FBL top-up skipped for %s: stored bytes gone "
+                        "(source=%s)", sha[:12], source_path)
+                    continue
+                counts = store.leaf_copy_counts(sha)
+                rows = {int(r["leaf_index"]): r for r in store.leaves(sha)}
+                for idx in sorted(rows):
+                    if units >= max_units:
+                        break
+                    if counts.get(idx, 0) >= target:
+                        continue
+                    row = rows[idx]
+                    holding = {
+                        int(c["provider_id"])
+                        for c in store.leaf_copies(sha, idx)
+                        if c.get("state") in ("committed", "verified")}
+                    provider = self._pick_leaf_provider_for_file(
+                        candidates, exclude=exclude_global | holding,
+                        store=rep_store, fbl_store=store,
+                        file_sha256=sha)
+                    if provider is None:
+                        logger.info(
+                            "FBL top-up: no unused provider for leaf %s "
+                            "of %s (target=%d)", idx, sha[:12], target)
+                        break
+                    leaf_path = os.path.join(tmpdir, "leaf.bin")
+                    sliced_cid: Optional[str] = None
+                    used_source = None
+                    for cand in stored_candidates:
+                        try:
+                            sliced_cid = self._slice_leaf_file(
+                                cand, int(row["leaf_offset"]),
+                                int(row["leaf_length"]), leaf_path)
+                        except Exception:
+                            sliced_cid = None
+                            continue
+                        if sliced_cid == row["leaf_cid"]:
+                            used_source = cand
+                            break
+                    if used_source is None:
+                        logger.warning(
+                            "FBL top-up skipped leaf %s of %s: stored "
+                            "bytes no longer match recorded leaf CID",
+                            idx, sha[:12])
+                        continue
+                    params = self._fbl_leaf_params(
+                        {"onProgress": False}, leaf_path,
+                        {"encrypted": used_source.endswith(".encrypted")},
+                        provider, exclude_global)
+                    units += 1
+                    try:
+                        res = await self._js_call_with_retry(
+                            "synapse.upload", params, timeout=6000.0,
+                            max_retries=1)
+                    except Exception as exc:
+                        error_class = self._classify_fbl_error(exc)
+                        if error_class == "provider_store":
+                            self._record_fbl_provider_failure(
+                                rep_store, provider)
+                        logger.warning(
+                            "FBL top-up leaf %s of %s failed (%s): %s",
+                            idx, sha[:12], error_class, exc)
+                        continue
+                    res = res or {}
+                    copies = [c for c in (res.get("copies") or [])
+                              if isinstance(c, dict)]
+                    primary = copies[0] if copies else {}
+                    raw_pid = primary.get("providerId")
+                    try:
+                        provider_id = (int(raw_pid)
+                                       if raw_pid is not None else provider)
+                    except (TypeError, ValueError):
+                        provider_id = provider
+                    raw_ds = primary.get("dataSetId") or res.get("dataSetId")
+                    data_set_id = str(raw_ds) if raw_ds else None
+                    range_capable = primary.get("rangeCapable")
+                    if not isinstance(range_capable, bool):
+                        range_capable = None
+                    piece_raw = str(res.get("pieceCid")
+                                    or res.get("dealId") or "")
+                    try:
+                        from haven_cli.services.piece_cid import (
+                            require_piece_cid,
+                        )
+
+                        piece = require_piece_cid(
+                            piece_raw,
+                            context=f"FBL top-up leaf {idx}")
+                    except ValueError as exc:
+                        self._record_fbl_provider_failure(
+                            rep_store, provider_id)
+                        logger.warning(
+                            "FBL top-up leaf %s of %s rejected: %s",
+                            idx, sha[:12], exc)
+                        continue
+                    if str(res.get("cid") or "") not in ("", row["leaf_cid"]):
+                        logger.warning(
+                            "FBL top-up leaf %s of %s: wrapper CID "
+                            "mismatch; refusing piece", idx, sha[:12])
+                        continue
+                    store.record_leaf_copy(
+                        sha, idx, piece_cid=piece,
+                        provider_id=provider_id,
+                        data_set_id=data_set_id,
+                        range_capable=range_capable)
+                    self._record_fbl_provider_success(
+                        rep_store, provider_id, piece, data_set_id,
+                        range_capable)
+                    logger.info(
+                        "FBL top-up: leaf %s of %s now on provider %s "
+                        "(%d/%d)", idx, sha[:12], provider_id,
+                        counts.get(idx, 0) + 1, target)
+        finally:
+            import shutil
+
+            shutil.rmtree(tmpdir, ignore_errors=True)
+        return units
 
     async def _list_provider_candidates(self, config: Dict[str, Any]) -> List[int]:
         """All registered providers passing preflight (reachable != False)."""
@@ -1236,105 +1586,939 @@ class UploadStep(ConditionalStep):
                 combined_failed_providers)
         return merged
 
+    # ── FBL resumable engine helpers (plan §§2-4) ─────────────────────
+
+    def _classify_fbl_error(self, error: BaseException) -> str:
+        """Classify a leaf-upload failure (plan §4 vocabulary).
+
+        ``transport_unknown`` consumes nothing (no strike, no reputation
+        effect); ``payment_wallet`` never touches reputation;
+        ``provider_store`` is the only class that strikes a provider;
+        ``local_disk`` parks immediately; ``permanent`` aborts the run
+        through the existing step-level permanent handling.
+        """
+        parts = [str(error)]
+        cause = getattr(error, "cause", None)
+        if cause is not None:
+            parts.append(str(cause))
+        msg = " ".join(parts).lower()
+        errno = getattr(error, "errno", None)
+        if errno == 28 or "no space left on device" in msg or "enospc" in msg \
+                or "disk full" in msg:
+            return "local_disk"
+        if self._is_insufficient_balance_error(error) or any(p in msg for p in (
+                "insufficient balance", "insufficient funds",
+                "actor balance less than needed", "not enough funds",
+                "insufficient usdfc")):
+            return "permanent"
+        if any(p in msg for p in (
+                "depositwithpermitandapproveoperator", "eip2612",
+                "invalid signature", "permit", "allowance",
+                "approveoperator")):
+            return "payment_wallet"
+        if any(p in msg for p in (
+                "invalid configuration", "not configured", "invalid api key",
+                "unauthorized", "forbidden", "bad request")):
+            return "permanent"
+        if isinstance(error, (ValueError, TypeError)) and not isinstance(
+                error, _FblRunAborted):
+            # Programming/config-shaped errors (but never the leaf CID /
+            # piece validation errors, which are classified where raised).
+            return "permanent"
+        if any(p in msg for p in (
+                "failed to store", "did not commit", "not committed to warm",
+                "failed to store piece", "store failed")):
+            return "provider_store"
+        # RPC failures, bridge failures, timeouts (incl. account-summary),
+        # connection resets — and anything unrecognised — are transport
+        # unknowns: probe if a piece CID exists, else retry; no strike.
+        return "transport_unknown"
+
+    @staticmethod
+    def _slice_leaf_file(source_path: str, offset: int, length: int,
+                         dest_path: str) -> str:
+        """Copy one leaf span to *dest_path*; return its raw leaf CID str."""
+        import hashlib
+
+        from haven_cli.services.fbl import cid_bytes_to_str
+
+        digest = hashlib.sha256()
+        remaining = length
+        with open(source_path, "rb") as src, open(dest_path, "wb") as dst:
+            src.seek(offset)
+            while remaining > 0:
+                chunk = src.read(min(1 << 20, remaining))
+                if not chunk:
+                    raise RuntimeError(
+                        f"FBL slice hit EOF at offset {offset} "
+                        f"({length - remaining}/{length} bytes)")
+                digest.update(chunk)
+                dst.write(chunk)
+                remaining -= len(chunk)
+        return cid_bytes_to_str(b"\x01\x55\x12\x20" + digest.digest())
+
+    @staticmethod
+    def _discover_fbl_identity(file_to_upload: str):
+        """One streaming pass: (file_sha256, spans, per-leaf CID strings).
+
+        The file is never loaded into memory; each span is read exactly
+        once here. Committed leaves are validated against these CIDs on
+        resume, so a matching leaf is never re-sliced or re-uploaded.
+        """
+        import hashlib
+
+        from haven_aol.fbl import plan_leaves
+
+        from haven_cli.services.fbl import cid_bytes_to_str
+
+        file_size = os.path.getsize(file_to_upload)
+        spans = plan_leaves(file_size)
+        file_digest = hashlib.sha256()
+        leaf_cids: List[str] = []
+        with open(file_to_upload, "rb") as src:
+            for offset, length in spans:
+                leaf_digest = hashlib.sha256()
+                remaining = length
+                while remaining > 0:
+                    chunk = src.read(min(1 << 20, remaining))
+                    if not chunk:
+                        raise RuntimeError(
+                            f"FBL discovery hit EOF at offset {offset} "
+                            f"({length - remaining}/{length} bytes)")
+                    file_digest.update(chunk)
+                    leaf_digest.update(chunk)
+                    remaining -= len(chunk)
+                leaf_cids.append(cid_bytes_to_str(
+                    b"\x01\x55\x12\x20" + leaf_digest.digest()))
+        return file_digest.hexdigest(), spans, leaf_cids
+
+    def _best_leaf_provider(self, candidates: List[int], *,
+                            exclude: set, store: Any,
+                            used: Optional[set] = None) -> Optional[int]:
+        """Best-reputation provider for one leaf (plan §3).
+
+        Quarantined/excluded providers are skipped; reputation order
+        always wins. Only on an exact score tie does the picker prefer
+        a provider not in *used* (already holding a leaf of this file —
+        spreading PDP load), then the smallest provider id. Scores are
+        snapshotted once: they decay with wall-clock time, so
+        recomputing them between max() and the tie filter would make
+        the tie set spuriously empty.
+        """
+        pool = [int(p) for p in dict.fromkeys(candidates or [])
+                if int(p) not in exclude]
+        if store is not None and pool:
+            try:
+                pool = [p for p in pool if not store.is_quarantined(p)]
+            except Exception:
+                pass
+        if not pool:
+            return None
+        scores: Dict[int, float] = {}
+        for pid in pool:
+            if store is None:
+                scores[pid] = 0.5
+                continue
+            try:
+                scores[pid] = float(store.score(pid).score)
+            except Exception:
+                scores[pid] = 0.5
+        best = max(scores.values())
+        tied = [p for p in pool if scores[p] == best]
+        if used:
+            unused = [p for p in tied if p not in used]
+            if unused:
+                tied = unused
+        return min(tied)
+
+    def _pick_leaf_provider(self, candidates: List[int], *,
+                            exclude: set, store: Any,
+                            file_sha256: Optional[str] = None) -> Optional[int]:
+        return self._best_leaf_provider(candidates, exclude=exclude,
+                                        store=store)
+
+    def _pick_leaf_provider_for_file(self, candidates: List[int], *,
+                                     exclude: set, store: Any,
+                                     fbl_store: Any,
+                                     file_sha256: str) -> Optional[int]:
+        """``_best_leaf_provider`` plus the equal-score spreading rule
+        against providers already holding a leaf of this file."""
+        used: set[int] = set()
+        try:
+            for copy in fbl_store.leaf_copies(file_sha256):
+                if copy.get("state") in ("committed", "verified"):
+                    used.add(int(copy["provider_id"]))
+        except Exception:
+            used = set()
+        return self._best_leaf_provider(candidates, exclude=exclude,
+                                        store=store, used=used)
+
+    async def _probe_leaf_piece(self, piece_cid: str,
+                                provider_id: Optional[int] = None,
+                                network_mode: str = "testnet") -> Optional[bool]:
+        """Tri-state probe: True serving / False definitive miss / None unknown.
+
+        ``verifyPieceRetrieval`` first; on failure fall back to the
+        registry range probe. Transport errors are unknown (None) and
+        consume nothing — never a strike.
+        """
+        if not piece_cid:
+            return None
+        try:
+            await self._js_call_with_retry(
+                "synapse.verifyPieceRetrieval",
+                {"pieceCid": piece_cid}, timeout=600.0, max_retries=1)
+            return True
+        except Exception:
+            pass
+        try:
+            providers = await self._probe_piece_providers(piece_cid,
+                                                          network_mode)
+        except Exception:
+            return None
+        if not providers:
+            return None
+        if provider_id is not None:
+            return bool(providers.get(int(provider_id)))
+        return any(providers.values())
+
+    @staticmethod
+    def _record_fbl_provider_success(store: Any, provider_id: int,
+                                     piece_cid: str,
+                                     data_set_id: Optional[str],
+                                     range_capable: Any) -> None:
+        if store is None or provider_id is None:
+            return
+        try:
+            store.record_outcome(int(provider_id), success=True)
+            if range_capable is not None:
+                store.record_range(int(provider_id),
+                                   capable=bool(range_capable))
+            if piece_cid:
+                store.record_copy(
+                    piece_cid, int(provider_id),
+                    data_set_id=str(data_set_id) if data_set_id else None,
+                    range_capable=(None if range_capable is None
+                                   else bool(range_capable)))
+        except Exception as exc:  # reputation bookkeeping never fails leaves
+            logger.warning("Could not record FBL provider success %s: %s",
+                           provider_id, exc)
+
+    @staticmethod
+    def _record_fbl_provider_failure(store: Any, provider_id: int, *,
+                                     verified: bool = False) -> None:
+        if store is None or provider_id is None:
+            return
+        try:
+            store.record_outcome(int(provider_id), success=False,
+                                 verified=verified)
+        except Exception as exc:
+            logger.warning("Could not record FBL provider failure %s: %s",
+                           provider_id, exc)
+
+    @staticmethod
+    def _fbl_leaf_params(base_params: Dict[str, Any],
+                         leaf_path: str,
+                         upload_metadata: Dict[str, Any],
+                         provider_id: Optional[int],
+                         exclude_ids: set) -> Dict[str, Any]:
+        """One leaf = exactly one copy to exactly one provider (plan §3)."""
+        params = dict(base_params)
+        params["filePath"] = leaf_path
+        params["metadata"] = upload_metadata
+        params["copies"] = 1
+        params.pop("parallelBatches", None)
+        if provider_id is not None:
+            params["providerIds"] = [int(provider_id)]
+        else:
+            params.pop("providerIds", None)
+        if exclude_ids:
+            params["excludeProviderIds"] = sorted(int(p) for p in exclude_ids)
+        else:
+            params.pop("excludeProviderIds", None)
+        return params
+
+    @staticmethod
+    def _note_provider_strike(run_state: Dict[str, Any],
+                              provider_id: Optional[int],
+                              leaf_index: int = -1) -> int:
+        """One strike for a provider on one leaf; the second strike
+        excludes it for the rest of this file run (plan §4, mirroring
+        the top-up loop's two-strikes rule). Keyed per (leaf, provider):
+        concurrent leaves succeeding on the same provider must not
+        erase this leaf's strike evidence."""
+        if provider_id is None:
+            return 0
+        key = (int(leaf_index), int(provider_id))
+        consecutive = run_state["consecutive"]
+        consecutive[key] = consecutive.get(key, 0) + 1
+        strikes = consecutive[key]
+        if strikes >= 2:
+            run_state["excluded"].add(int(provider_id))
+        return strikes
+
+    def _fbl_backoff(self, attempt: int) -> float:
+        delays = self._fbl_retry_backoffs
+        if not delays:
+            return 0.0
+        return float(delays[min(max(0, attempt - 1), len(delays) - 1)])
+
+    async def _upload_one_fbl_leaf(
+        self, *, index: int, offset: int, length: int,
+        expected_leaf_cid: str, total_leaves: int, worker_id: int,
+        file_to_upload: str, tmpdir: str, store: Any, file_sha256: str,
+        attempts_base: int, base_params: Dict[str, Any],
+        upload_metadata: Dict[str, Any], candidates: List[int],
+        rep_store: Any, network_mode: str,
+        run_state: Dict[str, Any],
+    ) -> Optional[Dict[str, Any]]:
+        """Upload one missing leaf (retry/classify/probe, plan §4).
+
+        Returns the committed leaf record, or None when the per-run
+        attempt budget is exhausted (the file then parks). Raises
+        ``_FblRunAborted`` for disk-full / permanent failures.
+        """
+        from haven_cli.services.piece_cid import require_piece_cid
+
+        leaf_path = os.path.join(tmpdir, f"w{worker_id}.bin")
+        max_attempts = max(1, int(self._fbl_leaf_max_attempts))
+        forced_provider: Optional[int] = None
+        last_error: Exception | None = None
+        last_class = "transport_unknown"
+
+        def _record_failure(error: Any, error_class: str, strike: bool) -> None:
+            store.record_leaf_failure(
+                file_sha256, index, error=error, error_class=error_class,
+                strike=strike, leaf_offset=offset, leaf_length=length,
+                leaf_cid=expected_leaf_cid)
+
+        for attempt in range(1, max_attempts + 1):
+            attempts_used = attempts_base + attempt
+            provider = forced_provider
+            forced_provider = None
+            if provider is None:
+                provider = self._pick_leaf_provider_for_file(
+                    candidates, exclude=run_state["excluded"],
+                    store=rep_store, fbl_store=store,
+                    file_sha256=file_sha256)
+            # Slice this attempt's span to the worker's own temp file.
+            try:
+                sliced_cid = self._slice_leaf_file(
+                    file_to_upload, offset, length, leaf_path)
+            except OSError as exc:
+                error_class = self._classify_fbl_error(exc)
+                if error_class == "local_disk":
+                    _record_failure(exc, error_class, strike=False)
+                    raise _FblRunAborted(str(exc), "local_disk") from exc
+                last_error, last_class = exc, error_class
+                _record_failure(exc, error_class, strike=False)
+                if attempt < max_attempts:
+                    await asyncio.sleep(self._fbl_backoff(attempt))
+                continue
+            except RuntimeError as exc:
+                # EOF while slicing: the source changed under the run.
+                # Abort (parked by the caller), never escape unparked.
+                raise _FblRunAborted(str(exc), "permanent") from exc
+            if sliced_cid != expected_leaf_cid:
+                raise _FblRunAborted(
+                    f"FBL source bytes changed during upload at leaf "
+                    f"{index}: sliced CID {sliced_cid} != discovered "
+                    f"{expected_leaf_cid}", "permanent")
+            params = self._fbl_leaf_params(
+                base_params, leaf_path, upload_metadata, provider,
+                run_state["global_exclude"])
+            try:
+                res = await self._js_call_with_retry(
+                    "synapse.upload", params, timeout=6000.0, max_retries=1)
+            except Exception as exc:
+                error_class = self._classify_fbl_error(exc)
+                last_error, last_class = exc, error_class
+                if error_class == "permanent":
+                    # No leaf attempt consumed (plan §Tests): park via the
+                    # abort path and let step-level permanent handling run.
+                    raise _FblRunAborted(str(exc), "permanent") from exc
+                if error_class == "local_disk":
+                    _record_failure(exc, error_class, strike=False)
+                    raise _FblRunAborted(str(exc), "local_disk") from exc
+                if error_class == "provider_store":
+                    _record_failure(exc, error_class, strike=True)
+                    if provider is not None:
+                        self._record_fbl_provider_failure(rep_store, provider)
+                        self._note_provider_strike(run_state, provider, index)
+                elif error_class == "payment_wallet":
+                    # Wrapper invalidates its preflight cache on payment
+                    # errors (§5), so the retry re-prepares with a fresh
+                    # permit. No provider/strike effect, ever.
+                    _record_failure(exc, error_class, strike=False)
+                else:  # transport_unknown: probe impossible (no piece
+                    # CID on the exception path); retry same provider —
+                    # re-adding an identical piece is idempotent (§4).
+                    _record_failure(exc, error_class, strike=False)
+                    forced_provider = provider
+                if attempt < max_attempts:
+                    await asyncio.sleep(self._fbl_backoff(attempt))
+                continue
+
+            res = res or {}
+            copies = [c for c in (res.get("copies") or [])
+                      if isinstance(c, dict)]
+            primary = copies[0] if copies else {}
+            raw_pid = primary.get("providerId")
+            try:
+                provider_id = int(raw_pid) if raw_pid is not None else provider
+            except (TypeError, ValueError):
+                provider_id = provider
+            raw_ds = primary.get("dataSetId") or res.get("dataSetId")
+            data_set_id = str(raw_ds) if raw_ds else None
+            range_capable = primary.get("rangeCapable")
+            if not isinstance(range_capable, bool):
+                range_capable = None
+            piece_raw = str(res.get("pieceCid") or res.get("dealId") or "")
+
+            validation_error: Optional[str] = None
+            got_cid = str(res.get("cid") or "")
+            if got_cid != expected_leaf_cid:
+                validation_error = (
+                    f"FBL leaf {index}: wrapper root CID {got_cid} "
+                    f"!= raw leaf CID {expected_leaf_cid}; refusing piece")
+            piece: Optional[str] = None
+            if validation_error is None:
+                try:
+                    piece = require_piece_cid(
+                        piece_raw, context=f"FBL leaf {index} upload")
+                except ValueError as exc:
+                    validation_error = str(exc)
+            if validation_error is not None:
+                last_error = RuntimeError(validation_error)
+                last_class = "provider_store"
+                _record_failure(validation_error, "provider_store",
+                                strike=True)
+                if provider_id is not None:
+                    self._record_fbl_provider_failure(rep_store, provider_id)
+                    self._note_provider_strike(run_state, provider_id, index)
+                if attempt < max_attempts:
+                    await asyncio.sleep(self._fbl_backoff(attempt))
+                continue
+
+            if provider_id is None or not copies:
+                # Wrapper reported no committed copy: probe by PieceCID
+                # before blaming the provider (secondaries may pull).
+                serving: List[int] = []
+                try:
+                    probe_map = await self._probe_piece_providers(
+                        piece or "", network_mode)
+                    serving = [int(pid) for pid, cap in probe_map.items()
+                               if cap]
+                except Exception:
+                    serving = []
+                if serving:
+                    provider_id = serving[0]
+                    range_capable = True
+                    copies = [{"providerId": provider_id}]
+                else:
+                    err = (f"FBL leaf {index}: wrapper reported no "
+                           f"committed copy for piece {piece}")
+                    last_error, last_class = RuntimeError(err), "provider_store"
+                    _record_failure(err, "provider_store", strike=True)
+                    blamed = provider_id if provider_id is not None else provider
+                    if blamed is not None:
+                        self._record_fbl_provider_failure(rep_store, blamed)
+                        self._note_provider_strike(run_state, blamed, index)
+                    if attempt < max_attempts:
+                        await asyncio.sleep(self._fbl_backoff(attempt))
+                    continue
+
+            # Committed: persist BEFORE anything else (plan §1) — the
+            # next leaf is sliced only after this hits the store.
+            store.record_leaf_committed(
+                file_sha256, index, leaf_cid=expected_leaf_cid,
+                piece_cid=piece, provider_id=provider_id,
+                data_set_id=data_set_id, leaf_offset=offset,
+                leaf_length=length, attempts=attempts_used)
+            store.record_leaf_copy(
+                file_sha256, index, piece_cid=piece,
+                provider_id=provider_id, data_set_id=data_set_id,
+                range_capable=range_capable)
+            self._record_fbl_provider_success(
+                rep_store, provider_id, piece or "", data_set_id,
+                range_capable)
+            if provider_id is not None:
+                run_state["consecutive"].pop((index, int(provider_id)), None)
+            logger.info(
+                "FBL leaf %s/%s uploaded: %s -> %s",
+                index + 1, total_leaves, expected_leaf_cid, piece)
+
+            verdict = await self._probe_leaf_piece(
+                piece or "", provider_id, network_mode)
+            if verdict is True:
+                store.record_leaf_verified(file_sha256, index)
+                return {"index": index, "piece": piece, "verified": True}
+            if verdict is False:
+                # Definitive miss: provider does not serve the piece it
+                # committed. Strike it, discard the commitment, and let
+                # the leaf move to another provider.
+                logger.warning(
+                    "FBL leaf %s committed to provider %s but probe "
+                    "misses piece %s; striking provider and re-uploading",
+                    index, provider_id, piece)
+                self._record_fbl_provider_failure(rep_store, provider_id)
+                store.discard_leaf(file_sha256, index)
+                self._note_provider_strike(run_state, provider_id, index)
+                last_error = RuntimeError(
+                    f"FBL leaf {index}: provider {provider_id} does not "
+                    f"serve committed piece {piece}")
+                last_class = "provider_store"
+                if attempt < max_attempts:
+                    await asyncio.sleep(self._fbl_backoff(attempt))
+                continue
+            # Unknown: committed work is parked for re-probe by the drain,
+            # never re-uploaded while a probe can still find it.
+            store.record_leaf_pending_verification(file_sha256, index)
+            return {"index": index, "piece": piece, "verified": False}
+
+        run_state["failures"].append(
+            (str(last_error) if last_error else "FBL leaf upload failed",
+             last_class))
+        return None
+
+    async def _upload_fbl_manifest(
+        self, *, store: Any, file_sha256: str, root_cid_str: str,
+        manifest_bytes: bytes, tmpdir: str,
+        base_params: Dict[str, Any], upload_metadata: Dict[str, Any],
+        candidates: List[int], rep_store: Any, network_mode: str,
+        run_state: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        """Upload (or re-probe/reuse) the manifest piece (plan §2 step 4).
+
+        A recorded manifest is re-probed and reused; a definitive miss
+        clears it for one re-upload of the manifest alone (the CAR bytes
+        are deterministic, so the piece CID is identical — idempotent).
+        Raises ``_FblRunAborted`` when the run must park.
+        """
+        from haven_cli.services.piece_cid import require_piece_cid
+
+        existing = store.get_upload(file_sha256) or {}
+        existing_piece = existing.get("manifest_piece_cid")
+        if existing_piece and existing.get("root_cid") in (None, root_cid_str):
+            verdict = await self._probe_leaf_piece(
+                str(existing_piece), existing.get("manifest_provider_id"),
+                network_mode)
+            if verdict is True:
+                logger.info(
+                    "FBL manifest already committed (%s); reusing after "
+                    "re-probe", existing_piece)
+                pid = existing.get("manifest_provider_id")
+                return {
+                    "cid": root_cid_str,
+                    "pieceCid": str(existing_piece),
+                    "complete": True,
+                    "copies": [{
+                        "providerId": str(pid) if pid is not None else "manifest",
+                        "dataSetId": (str(existing["manifest_data_set_id"])
+                                      if existing.get("manifest_data_set_id")
+                                      else ""),
+                        "rangeCapable": True,
+                    }],
+                    "dataSetId": (str(existing["manifest_data_set_id"])
+                                  if existing.get("manifest_data_set_id")
+                                  else ""),
+                }
+            if verdict is False:
+                logger.warning(
+                    "FBL manifest %s proven not committed on re-probe; "
+                    "clearing and re-uploading manifest only",
+                    existing_piece)
+                store.clear_manifest(file_sha256)
+            else:
+                raise _FblRunAborted(
+                    f"FBL manifest {existing_piece} committed but probe "
+                    f"inconclusive; parking for drain re-probe",
+                    "transport_unknown")
+        elif existing_piece:
+            store.clear_manifest(file_sha256)
+
+        manifest_path = os.path.join(tmpdir, "manifest.car")
+        Path(manifest_path).write_bytes(manifest_bytes)
+        max_attempts = max(1, int(self._fbl_leaf_max_attempts))
+        forced_provider: Optional[int] = None
+        last_error: Exception | None = None
+        last_class = "transport_unknown"
+        for attempt in range(1, max_attempts + 1):
+            provider = forced_provider
+            forced_provider = None
+            if provider is None:
+                provider = self._pick_leaf_provider_for_file(
+                    candidates, exclude=run_state["excluded"],
+                    store=rep_store, fbl_store=store,
+                    file_sha256=file_sha256)
+            params = self._fbl_leaf_params(
+                base_params, manifest_path, upload_metadata, provider,
+                run_state["global_exclude"])
+            try:
+                res = await self._js_call_with_retry(
+                    "synapse.upload", params, timeout=6000.0, max_retries=1)
+            except Exception as exc:
+                error_class = self._classify_fbl_error(exc)
+                last_error, last_class = exc, error_class
+                if error_class == "permanent":
+                    raise _FblRunAborted(str(exc), "permanent") from exc
+                if error_class == "local_disk":
+                    raise _FblRunAborted(str(exc), "local_disk") from exc
+                if error_class == "provider_store" and provider is not None:
+                    self._record_fbl_provider_failure(rep_store, provider)
+                    self._note_provider_strike(run_state, provider)
+                elif error_class == "transport_unknown":
+                    forced_provider = provider
+                if attempt < max_attempts:
+                    await asyncio.sleep(self._fbl_backoff(attempt))
+                continue
+            res = res or {}
+            copies = [c for c in (res.get("copies") or [])
+                      if isinstance(c, dict)]
+            primary = copies[0] if copies else {}
+            raw_pid = primary.get("providerId")
+            try:
+                provider_id = int(raw_pid) if raw_pid is not None else provider
+            except (TypeError, ValueError):
+                provider_id = provider
+            raw_ds = primary.get("dataSetId") or res.get("dataSetId")
+            data_set_id = str(raw_ds) if raw_ds else None
+            piece_raw = str(res.get("pieceCid") or res.get("dealId") or "")
+            # No CID-equality check for the manifest: the wrapper packs
+            # the CAR file as a single-block CAR, so its returned root
+            # CID is the raw CID of the CAR bytes, not the FBL root
+            # (readers unwrap the piece, then parse the inner CAR).
+            # The valid PieceCID plus the retrieval probe are the proof.
+            validation_error: Optional[str] = None
+            piece: Optional[str] = None
+            if validation_error is None:
+                try:
+                    piece = require_piece_cid(
+                        piece_raw, context="FBL manifest upload")
+                except ValueError as exc:
+                    validation_error = str(exc)
+            if validation_error is not None or provider_id is None or not copies:
+                err = validation_error or (
+                    "FBL manifest: wrapper reported no committed copy")
+                last_error, last_class = RuntimeError(err), "provider_store"
+                blamed = provider_id if provider_id is not None else provider
+                if blamed is not None:
+                    self._record_fbl_provider_failure(rep_store, blamed)
+                    self._note_provider_strike(run_state, blamed)
+                if attempt < max_attempts:
+                    await asyncio.sleep(self._fbl_backoff(attempt))
+                continue
+            # Persisted immediately, before verification (plan §2 step 4).
+            store.record_manifest(
+                file_sha256, root_cid=root_cid_str,
+                manifest_piece_cid=piece, provider_id=provider_id,
+                data_set_id=data_set_id)
+            range_capable = primary.get("rangeCapable")
+            self._record_fbl_provider_success(
+                rep_store, provider_id, piece, data_set_id,
+                range_capable if isinstance(range_capable, bool) else None)
+            verdict = await self._probe_leaf_piece(
+                piece, provider_id, network_mode)
+            if verdict is True:
+                return res
+            # Committed but not yet provably serving: park; the next run
+            # re-probes the recorded manifest instead of re-uploading.
+            raise _FblRunAborted(
+                f"FBL manifest {piece} committed but not yet verifiable; "
+                f"parking for re-probe", "transport_unknown")
+        raise _FblRunAborted(
+            str(last_error) if last_error else "FBL manifest upload failed",
+            last_class)
+
     async def _upload_fbl(
         self,
         file_to_upload: str,
         upload_params: Dict[str, Any],
         upload_metadata: Dict[str, Any],
+        *,
+        config: Optional[Dict[str, Any]] = None,
+        reputation_store: Any = None,
+        candidates: Optional[List[int]] = None,
+        pinned_ids: Optional[List[int]] = None,
+        exclude_ids: Optional[set] = None,
+        target_copies: int = 1,
+        video_path: Optional[str] = None,
+        job_id: Optional[int] = None,
     ):
-        """Slice oversize stored bytes into leaf pieces under one FBL root.
+        """Slice oversize stored bytes into leaf pieces under one FBL root,
+        resumably (plan §2).
 
         Encrypt-then-slice: *file_to_upload* is already the final stored
         bytes (FEE ciphertext when encryption is on), so leaves are
         slices of that blob and FBL lengths are stored-byte lengths.
-        Each leaf is uploaded through the unchanged single-piece
-        ``synapse.upload`` path (leaves are 8,323,072 bytes, under the
-        32 MiB single-block threshold, so the wrapper's root CID for a
-        leaf is exactly the raw CID the FBL tree must link to — verified
-        locally against the leaf hash before the piece is trusted).
-        The FBL blocks are then packed into a manifest CAR and uploaded
-        as one more piece. Returns ``(manifest_js_result, leaf_pieces,
-        root_cid_str)``; the caller verifies the manifest result with
-        the normal FOC checks and overrides the root CID.
+        Each leaf is exactly one copy to one reputation-picked provider;
+        every committed leaf is persisted in the FBL progress store
+        before the next leaf is sliced, so any retry/restart resumes at
+        the first missing leaf. Returns ``(manifest_js_result,
+        leaf_pieces, root_cid_str)``; the caller verifies the manifest
+        result with the normal FOC checks and overrides the root CID.
+        Keyword arguments are optional: direct callers keep the original
+        three-positional shape.
         """
-        import hashlib
+        file_sha256, spans, leaf_cids = self._discover_fbl_identity(
+            file_to_upload)
+        lock = self._fbl_locks.setdefault(file_sha256, asyncio.Lock())
+        async with lock:
+            return await self._upload_fbl_locked(
+                file_to_upload, upload_params, upload_metadata,
+                file_sha256=file_sha256, spans=spans, leaf_cids=leaf_cids,
+                config=config, reputation_store=reputation_store,
+                candidates=candidates, pinned_ids=pinned_ids,
+                exclude_ids=exclude_ids, target_copies=target_copies,
+                video_path=video_path, job_id=job_id)
+
+    async def _upload_fbl_locked(
+        self,
+        file_to_upload: str,
+        upload_params: Dict[str, Any],
+        upload_metadata: Dict[str, Any],
+        *,
+        file_sha256: str,
+        spans: List,
+        leaf_cids: List[str],
+        config: Optional[Dict[str, Any]],
+        reputation_store: Any,
+        candidates: Optional[List[int]],
+        pinned_ids: Optional[List[int]],
+        exclude_ids: Optional[set],
+        target_copies: int,
+        video_path: Optional[str],
+        job_id: Optional[int],
+    ):
         import shutil
         import tempfile
 
-        from haven_aol.fbl import encode_root, plan_leaves
+        from haven_aol.fbl import encode_root
 
         from haven_cli.services.fbl import (
             build_manifest_car,
             cid_bytes_to_str,
             cid_str_to_bytes,
         )
-        from haven_cli.services.piece_cid import require_piece_cid
 
-        file_size = os.path.getsize(file_to_upload)
-        spans = plan_leaves(file_size)
+        cfg = config or {}
+        network_mode = str(
+            cfg.get("network_mode")
+            or self._config.get("network_mode", "testnet"))
+        leaf_size = int(spans[0][1]) if spans else 0
+        store = self._fbl_progress_store(cfg)
         tmpdir = tempfile.mkdtemp(prefix="haven-fbl-")
-        leaf_pieces: List[Dict[str, Any]] = []
         try:
-            with open(file_to_upload, "rb") as src:
-                for index, (_offset, length) in enumerate(spans):
-                    leaf_path = os.path.join(tmpdir, f"leaf-{index:06d}.bin")
-                    digest = hashlib.sha256()
-                    remaining = length
-                    with open(leaf_path, "wb") as dst:
-                        while remaining > 0:
-                            chunk = src.read(min(1 << 20, remaining))
-                            if not chunk:
-                                raise RuntimeError(
-                                    f"FBL slice hit EOF at leaf {index} "
-                                    f"({length - remaining}/{length} bytes)"
-                                )
-                            digest.update(chunk)
-                            dst.write(chunk)
-                            remaining -= len(chunk)
-                    leaf_cid = cid_bytes_to_str(b"\x01\x55\x12\x20" + digest.digest())
-                    params = dict(upload_params)
-                    params["filePath"] = leaf_path
-                    params["metadata"] = upload_metadata
-                    res = await self._js_call_with_retry(
-                        "synapse.upload", params, timeout=6000.0, max_retries=1)
-                    got_cid = str((res or {}).get("cid") or "")
-                    if got_cid != leaf_cid:
-                        raise RuntimeError(
-                            f"FBL leaf {index}: wrapper root CID {got_cid} "
-                            f"!= raw leaf CID {leaf_cid}; refusing piece"
-                        )
-                    piece = require_piece_cid(
-                        str((res or {}).get("pieceCid") or (res or {}).get("dealId") or ""),
-                        context=f"FBL leaf {index} upload",
-                    )
-                    leaf_pieces.append(
-                        {"cid": leaf_cid, "piece": piece, "length": length})
-                    logger.info(
-                        "FBL leaf %s/%s uploaded: %s -> %s",
-                        index + 1, len(spans), leaf_cid, piece,
-                    )
+            store.get_or_create_upload(
+                file_sha256=file_sha256,
+                file_size=os.path.getsize(file_to_upload),
+                leaf_size=leaf_size, leaf_count=len(spans),
+                source_path=video_path or file_to_upload,
+                job_id=job_id if job_id is not None else self._job_id)
 
+            # Resume validation: a recorded leaf whose CID no longer
+            # matches the presented bytes is discarded back to the work
+            # list; matching leaves are never touched again.
+            for row in store.leaves(file_sha256):
+                idx = int(row["leaf_index"])
+                if row.get("piece_cid") and (
+                        idx >= len(leaf_cids)
+                        or row.get("leaf_cid") != leaf_cids[idx]):
+                    logger.warning(
+                        "FBL leaf %s checkpoint CID mismatch (recorded "
+                        "%s, presented %s); discarding and re-uploading",
+                        idx, row.get("leaf_cid"),
+                        leaf_cids[idx] if idx < len(leaf_cids) else None)
+                    store.discard_leaf(file_sha256, idx)
+
+            if candidates is None:
+                if pinned_ids is not None:
+                    candidates = [int(p) for p in pinned_ids]
+                else:
+                    candidates = [
+                        int(p) for p in (upload_params.get("providerIds")
+                                         or [])]
+            global_exclude = {int(p) for p in (exclude_ids or set())}
+            global_exclude |= {
+                int(p) for p in
+                (getattr(self, "_non_public_provider_ids", set()) or set())}
+            rep_store = reputation_store
+            run_state: Dict[str, Any] = {
+                "excluded": set(global_exclude),
+                "global_exclude": set(global_exclude),
+                "consecutive": {},
+                "failures": [],
+                "fatal": None,
+            }
+
+            # Re-probe committed-but-unverified leaves first (transport
+            # unknowns consume nothing; definitive misses re-upload).
+            for idx in store.unverified_leaf_indexes(file_sha256):
+                rows = {int(r["leaf_index"]): r
+                        for r in store.leaves(file_sha256)}
+                row = rows.get(idx)
+                if not row or not row.get("piece_cid"):
+                    continue
+                verdict = await self._probe_leaf_piece(
+                    str(row["piece_cid"]), row.get("provider_id"),
+                    network_mode)
+                if verdict is True:
+                    store.record_leaf_verified(file_sha256, idx)
+                    self._record_fbl_provider_success(
+                        rep_store, row.get("provider_id"),
+                        str(row["piece_cid"]), row.get("data_set_id"), True)
+                elif verdict is False:
+                    logger.warning(
+                        "FBL leaf %s re-probe definitively misses piece "
+                        "%s; discarding commitment for re-upload",
+                        idx, row["piece_cid"])
+                    self._record_fbl_provider_failure(
+                        rep_store, row.get("provider_id"))
+                    store.discard_leaf(file_sha256, idx)
+                    if row.get("provider_id") is not None:
+                        run_state["excluded"].add(
+                            int(row["provider_id"]))
+
+            missing = store.missing_leaf_indexes(file_sha256)
+            if missing:
+                try:
+                    concurrency = int(
+                        self._pipeline_value("fbl_leaf_concurrency", 3, cfg)
+                        or 3)
+                except (TypeError, ValueError):
+                    concurrency = 3
+                concurrency = max(1, min(16, concurrency))
+                # Disk precheck (kept): never start slicing what cannot fit.
+                try:
+                    free = shutil.disk_usage(tmpdir).free
+                except Exception:
+                    free = None
+                if free is not None and free < leaf_size * concurrency:
+                    err = ("No space left on device while slicing FBL "
+                           "leaves (precheck)")
+                    store.set_state(file_sha256, "parked", error=err,
+                                    error_class="local_disk")
+                    raise RuntimeError(err)
+
+                attempts_base = {
+                    int(r["leaf_index"]): int(r.get("attempts") or 0)
+                    for r in store.leaves(file_sha256)}
+                queue: asyncio.Queue = asyncio.Queue()
+                for idx in missing:
+                    queue.put_nowait(idx)
+
+                async def _worker(worker_id: int) -> None:
+                    while not queue.empty():
+                        if run_state["fatal"] is not None:
+                            return
+                        idx = queue.get_nowait()
+                        offset, length = spans[idx]
+                        try:
+                            await self._upload_one_fbl_leaf(
+                                index=idx, offset=int(offset),
+                                length=int(length),
+                                expected_leaf_cid=leaf_cids[idx],
+                                total_leaves=len(spans),
+                                worker_id=worker_id,
+                                file_to_upload=file_to_upload,
+                                tmpdir=tmpdir, store=store,
+                                file_sha256=file_sha256,
+                                attempts_base=attempts_base.get(idx, 0),
+                                base_params=upload_params,
+                                upload_metadata=upload_metadata,
+                                candidates=candidates,
+                                rep_store=rep_store,
+                                network_mode=network_mode,
+                                run_state=run_state)
+                        except _FblRunAborted as ab:
+                            if run_state["fatal"] is None:
+                                run_state["fatal"] = ab
+                            run_state["failures"].append(
+                                (str(ab), ab.error_class))
+                        except Exception as exc:  # defensive: one leaf
+                            # must never kill the pool unparked
+                            run_state["failures"].append(
+                                (str(exc), self._classify_fbl_error(exc)))
+                            logger.error(
+                                "FBL leaf %s failed unexpectedly: %s",
+                                idx, exc, exc_info=True)
+                        finally:
+                            queue.task_done()
+
+                workers = [asyncio.create_task(_worker(w))
+                           for w in range(min(concurrency, len(missing)))]
+                await asyncio.gather(*workers)
+
+            missing_after = store.missing_leaf_indexes(file_sha256)
+            unverified_after = store.unverified_leaf_indexes(file_sha256)
+            if missing_after or unverified_after:
+                fatal: Optional[_FblRunAborted] = run_state["fatal"]
+                if fatal is not None:
+                    store.set_state(file_sha256, "parked", error=str(fatal),
+                                    error_class=fatal.error_class)
+                    raise RuntimeError(str(fatal)) from fatal
+                if run_state["failures"]:
+                    err_text, err_class = run_state["failures"][0]
+                elif unverified_after:
+                    err_text = (f"FBL leaves pending verification: "
+                                f"{unverified_after}")
+                    err_class = "transport_unknown"
+                else:
+                    err_text = f"FBL leaves missing: {missing_after}"
+                    err_class = "transport_unknown"
+                store.set_state(file_sha256, "parked", error=err_text,
+                                error_class=err_class)
+                raise RuntimeError(
+                    f"FBL upload parked (missing={len(missing_after)} "
+                    f"unverified={len(unverified_after)}): {err_text}")
+
+            store.set_state(file_sha256, "leaves_complete")
+            leaf_pieces: List[Dict[str, Any]] = [
+                {"cid": str(r["leaf_cid"]), "piece": str(r["piece_cid"]),
+                 "length": int(r["leaf_length"])}
+                for r in store.leaves(file_sha256)]
             root_bytes, blocks = encode_root(
-                [(p["length"], cid_str_to_bytes(p["cid"])) for p in leaf_pieces])
-            manifest_path = os.path.join(tmpdir, "manifest.car")
-            Path(manifest_path).write_bytes(
-                build_manifest_car(root_bytes, blocks, leaf_pieces))
-            params = dict(upload_params)
-            params["filePath"] = manifest_path
-            params["metadata"] = upload_metadata
-            manifest_result = await self._js_call_with_retry(
-                "synapse.upload", params, timeout=6000.0, max_retries=1)
+                [(p["length"], cid_str_to_bytes(p["cid"]))
+                 for p in leaf_pieces])
+            root_cid_str = cid_bytes_to_str(root_bytes)
+            manifest_bytes = build_manifest_car(
+                root_bytes, blocks, leaf_pieces)
+            try:
+                manifest_result = await self._upload_fbl_manifest(
+                    store=store, file_sha256=file_sha256,
+                    root_cid_str=root_cid_str,
+                    manifest_bytes=manifest_bytes, tmpdir=tmpdir,
+                    base_params=upload_params,
+                    upload_metadata=upload_metadata,
+                    candidates=candidates, rep_store=rep_store,
+                    network_mode=network_mode, run_state=run_state)
+            except _FblRunAborted as ab:
+                store.set_state(file_sha256, "parked", error=str(ab),
+                                error_class=ab.error_class)
+                raise RuntimeError(str(ab)) from ab
 
-            # Every leaf must be retrievable, not just the manifest.
-            for entry in leaf_pieces:
-                await self._js_call_with_retry(
-                    "synapse.verifyPieceRetrieval",
-                    {"pieceCid": entry["piece"]},
-                    timeout=600.0, max_retries=1,
-                )
-            return manifest_result, leaf_pieces, cid_bytes_to_str(root_bytes)
+            store.set_state(file_sha256, "completed")
+            counts = store.leaf_copy_counts(file_sha256)
+            min_copies = min(counts.values()) if counts else 0
+            range_counts: Dict[int, int] = {}
+            for copy in store.leaf_copies(file_sha256):
+                if copy.get("range_capable"):
+                    li = int(copy["leaf_index"])
+                    range_counts[li] = range_counts.get(li, 0) + 1
+            min_range = (min(range_counts.get(i, 0)
+                             for i in range(len(spans))) if spans else 0)
+            manifest_result = dict(manifest_result or {})
+            manifest_result["fblMinLeafCopies"] = min_copies
+            manifest_result["fblMinRangeCapableLeafCopies"] = min_range
+            manifest_result["fblReplicationDegraded"] = bool(
+                target_copies > 1 and min_copies < target_copies)
+            return manifest_result, leaf_pieces, root_cid_str
         finally:
             shutil.rmtree(tmpdir, ignore_errors=True)
+            try:
+                store.close()
+            except Exception:
+                pass
 
     async def _upload_to_filecoin(
         self,
@@ -1418,16 +2602,28 @@ class UploadStep(ConditionalStep):
         exclude_ids = {int(p) for p in (config.get("synapse_exclude_provider_ids") or [])}
         candidates: List[int] = list(pinned_ids)
         initial_provider_ids: List[int] = list(pinned_ids)
+        # FBL is decided up front: oversize files pick leaf providers by
+        # reputation even at target=1 (one copy per leaf, topped up later).
+        from haven_cli.services.fbl import fbl_required_for_size
+
+        use_fbl = fbl_required_for_size(os.path.getsize(file_to_upload))
         store = None
-        if target_copies > 1:
-            store = self._reputation_store(config)
+        if target_copies > 1 or use_fbl:
+            try:
+                store = self._reputation_store(config)
+            except Exception as exc:
+                logger.warning(
+                    "Reputation store unavailable (%s); FBL leaf picking "
+                    "degrades to configured providers", exc)
+                store = None
             if not pinned_ids:
                 candidates = await self._list_provider_candidates(config)
-                import math
+                if store is not None and target_copies > 1:
+                    import math
 
-                initial_provider_ids = store.pick_providers(
-                    candidates, math.ceil(target_copies * 1.2),
-                    exclude=exclude_ids)
+                    initial_provider_ids = store.pick_providers(
+                        candidates, math.ceil(target_copies * 1.2),
+                        exclude=exclude_ids)
             elif len(initial_provider_ids) < target_copies:
                 initial_provider_ids = initial_provider_ids[:target_copies]
 
@@ -1473,11 +2669,13 @@ class UploadStep(ConditionalStep):
         # piece is sliced into leaves, each uploaded as its own piece,
         # with one FBL root CID over all of them (haven-aol PLAN.md §7).
         # Files at or under the cap keep the single-piece path above and
-        # below bit-for-bit. Top-up replication is skipped here because
-        # every leaf upload already requested the target copy count.
-        from haven_cli.services.fbl import fbl_required_for_size
-
-        use_fbl = fbl_required_for_size(os.path.getsize(file_to_upload))
+        # below bit-for-bit. Resumable FBL (FBL plan): each leaf costs one
+        # copy and is persisted in the progress store as it commits, so
+        # any failure parks the file and the next run resumes at the
+        # first missing leaf. Replication above one copy per leaf is
+        # topped up per leaf by the drain after completion — the file is
+        # done (and downloadable) at one verified copy per leaf, with
+        # replication_degraded reported until top-up reaches target.
         fbl_leaf_pieces: Optional[List[Dict[str, Any]]] = None
         fbl_root_cid: Optional[str] = None
         if use_fbl:
@@ -1487,11 +2685,17 @@ class UploadStep(ConditionalStep):
             )
             try:
                 result, fbl_leaf_pieces, fbl_root_cid = await self._upload_fbl(
-                    file_to_upload, upload_params, upload_metadata)
+                    file_to_upload, upload_params, upload_metadata,
+                    config=config, reputation_store=store,
+                    candidates=candidates, pinned_ids=pinned_ids,
+                    exclude_ids=exclude_ids, target_copies=target_copies,
+                    video_path=video_path, job_id=self._job_id)
             except Exception as e:
+                # No blanket _record_failed_providers here (plan §4):
+                # provider outcomes are recorded inside the leaf loop,
+                # per provider per leaf, after probing — wallet,
+                # transport, and disk failures never pollute reputation.
                 logger.error(f"Filecoin FBL upload failed: {e}")
-                if store is not None and not self._is_insufficient_balance_error(e):
-                    await self._record_failed_providers(store, initial_provider_ids)
                 raise RuntimeError(f"Upload to Filecoin failed: {e}") from e
         else:
           try:
@@ -1681,11 +2885,22 @@ class UploadStep(ConditionalStep):
             "filecoin_uploaded_at": uploaded_at.isoformat(),
             "filecoin_service_provider": foc.service_provider or None,
             "foc_copy_count": foc.copy_count,
-            "target_copies": foc.target_copies,
-            "committed_copies": foc.committed_copies,
-            "range_capable_copy_count": foc.range_capable_copy_count,
+            # FBL: replication accounting is per leaf (plan §3/§7) — the
+            # manifest's own single copy is not the file's replication.
+            # Committed/range counts are the per-leaf minimum across
+            # leaves; degraded until every leaf reaches target copies.
+            "target_copies": target_copies if use_fbl else foc.target_copies,
+            "committed_copies": (
+                int(result.get("fblMinLeafCopies", foc.committed_copies))
+                if use_fbl else foc.committed_copies),
+            "range_capable_copy_count": (
+                int(result.get("fblMinRangeCapableLeafCopies",
+                               foc.range_capable_copy_count))
+                if use_fbl else foc.range_capable_copy_count),
             "failed_providers": list(foc.failed_providers),
-            "replication_degraded": foc.degraded,
+            "replication_degraded": (
+                bool(result.get("fblReplicationDegraded", foc.degraded))
+                if use_fbl else foc.degraded),
             # Item 9: provider-health verdict, persisted per video below.
             "foc_retrievable": retrievability_confirmed,
             # Tri-state: proven | degraded. Both proceed to Arkiv;

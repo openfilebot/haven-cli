@@ -1116,3 +1116,103 @@ class TestHighReplicationTopUp:
             assert not store.is_quarantined(3)
         finally:
             store.close()
+
+
+class TestFblCheckpointSemantics:
+    """Resumable FBL (plan §7): a partial checkpoint is never proof of
+    upload — no CID persists, no completed job, no Tier-1 dedup skip."""
+
+    @pytest.mark.asyncio
+    async def test_partial_checkpoint_does_not_skip_upload(self, tmp_path):
+        from haven_cli.services.fbl_progress import FblProgressStore
+
+        store = FblProgressStore(tmp_path / "fbl_progress.db")
+        store.get_or_create_upload(
+            file_sha256="c" * 64, file_size=10000, leaf_size=4096,
+            leaf_count=3, source_path=str(tmp_path / "big.bin"))
+        store.record_leaf_committed(
+            "c" * 64, 0, leaf_cid="leaf-0", piece_cid=PIECE,
+            provider_id=2, data_set_id="42")
+        store.close()
+
+        step = UploadStep(config={"data_dir": str(tmp_path)})
+        context = PipelineContext(
+            source_path=tmp_path / "big.bin", options={})
+        assert await step.should_skip(context) is False
+
+    @pytest.mark.asyncio
+    async def test_failed_fbl_run_sets_no_cid_and_completes_no_job(
+            self, tmp_path):
+        import hashlib
+
+        import haven_aol.fbl as aol_fbl
+
+        payload = b"".join(
+            hashlib.sha256(f"seed-{i}".encode()).digest()
+            for i in range(400))[:3 * 4096]
+        video_file = tmp_path / "big.bin"
+        video_file.write_bytes(payload)
+        step = UploadStep(config={"network_mode": "testnet",
+                                  "data_dir": str(tmp_path)})
+        step._fbl_retry_backoffs = (0.0, 0.0, 0.0, 0.0)
+        context = PipelineContext(source_path=video_file, options={})
+
+        async def fake_js(method, params, **kwargs):
+            if method == "synapse.connect":
+                return None
+            if method == "synapse.listProviders":
+                return {"providers": [
+                    {"providerId": "2", "serviceUrl": "https://sp.example",
+                     "reachable": True},
+                    {"providerId": "9", "serviceUrl": "https://sp.example",
+                     "reachable": True},
+                ]}
+            if method == "synapse.upload":
+                raise RuntimeError("RPC request failed")
+            raise AssertionError(method)
+
+        real_plan = aol_fbl.plan_leaves
+        mock_bridge = MagicMock()
+        mock_bridge.on_notification = MagicMock(return_value=MagicMock())
+        update_db = AsyncMock()
+        with patch.object(step, "_get_js_bridge",
+                          AsyncMock(return_value=mock_bridge)), \
+                patch.object(step, "_js_call_with_retry",
+                             AsyncMock(side_effect=fake_js)), \
+                patch.object(step, "_update_database", update_db), \
+                patch("haven_cli.services.fbl.fbl_required",
+                      lambda size, enc=False: True), \
+                patch.object(aol_fbl, "plan_leaves",
+                             lambda total, leaf_size=4096: real_plan(total, 4096)), \
+                patch("haven_cli.pipeline.steps.upload_step.asyncio.sleep",
+                      new_callable=AsyncMock):
+            result = await step.process(context)
+
+        assert result.success is False
+        update_db.assert_not_awaited()          # no CID ever persisted
+        assert context.upload_result is None    # no completed upload proof
+        # The checkpoint survived the terminal failure for resume.
+        from haven_cli.services.fbl_progress import FblProgressStore
+
+        store = FblProgressStore(tmp_path / "fbl_progress.db")
+        try:
+            assert store.resumable_uploads()
+        finally:
+            store.close()
+
+    def test_insufficient_balance_wrapped_error_is_permanent(self):
+        step = UploadStep()
+        err = RuntimeError(
+            "Upload to Filecoin failed: Actor balance less than needed "
+            "0.001 < 0.07")
+        assert step._categorize_error(err) == ErrorCategory.PERMANENT
+        # Leaf-classifier vocabulary (plan §4) agrees.
+        assert step._classify_fbl_error(err) == "permanent"
+        assert step._classify_fbl_error(
+            RuntimeError("EIP2612: invalid signature")) == "payment_wallet"
+        assert step._classify_fbl_error(
+            RuntimeError("SP 72 failed to store")) == "provider_store"
+        assert step._classify_fbl_error(
+            RuntimeError("RPC request failed")) == "transport_unknown"
+        assert step._classify_fbl_error(
+            OSError(28, "No space left on device")) == "local_disk"

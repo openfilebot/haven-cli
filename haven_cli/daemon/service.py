@@ -302,6 +302,9 @@ class HavenDaemon:
                             self._pipeline_manager.drain_retrievability_sink_and_requeue,
                             consume_failure_budget=False,
                         ),
+                        drain_fbl=(
+                            self._pipeline_manager.drain_fbl_and_requeue
+                        ),
                         **copies_deps_from_config(self._config),
                     ),
                     interval_seconds=interval,

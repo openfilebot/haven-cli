@@ -221,6 +221,12 @@ class PipelineConfig:
     # ("Provider health: dataset=… status=live|degraded|…").
     # 0 disables the loop; the per-upload getStatus verdict still runs.
     provider_health_interval: int = 3600
+    # Resumable FBL uploads: actor-local progress DB (empty =
+    # <data_dir>/fbl_progress.db) recording every committed leaf so a
+    # retry/restart resumes at the first missing leaf instead of leaf 0,
+    # and how many leaf uploads run concurrently (one copy per leaf).
+    fbl_progress_db_path: str = ""
+    fbl_leaf_concurrency: int = 3
     # Dataset-per-epoch lifecycle (plan item 12): group uploads into
     # one dataset per AOL epoch (30 days).  When enabled, each
     # encrypted video's gate_epoch picks its dataset via
@@ -629,6 +635,11 @@ def _load_from_env(config: HavenConfig, prefix: str) -> HavenConfig:
     if env_val := os.environ.get(f"{prefix}PROVIDER_HEALTH_INTERVAL"):
         with suppress(ValueError):
             config.pipeline.provider_health_interval = int(env_val)
+    if env_val := os.environ.get(f"{prefix}FBL_PROGRESS_DB_PATH"):
+        config.pipeline.fbl_progress_db_path = env_val
+    if env_val := os.environ.get(f"{prefix}FBL_LEAF_CONCURRENCY"):
+        with suppress(ValueError):
+            config.pipeline.fbl_leaf_concurrency = int(env_val)
     if env_val := os.environ.get(f"{prefix}DATASET_PER_EPOCH_ENABLED"):
         config.pipeline.dataset_per_epoch_enabled = env_val.lower() in ("true", "1", "yes")
     # Note: Filecoin RPC endpoint is configured via blockchain.filecoin_rpc_override
@@ -842,6 +853,8 @@ def save_config(config: HavenConfig, path: Optional[Path] = None) -> None:
         "synapse_exclude_provider_ids = "
         + _format_toml_inline_array(list(config.pipeline.synapse_exclude_provider_ids)),
         f"provider_health_interval = {config.pipeline.provider_health_interval}",
+        f'fbl_progress_db_path = "{config.pipeline.fbl_progress_db_path or ""}"',
+        f"fbl_leaf_concurrency = {config.pipeline.fbl_leaf_concurrency}",
         f"sync_enabled = {str(config.pipeline.sync_enabled).lower()}",
         f"cleanup_enabled = {str(config.pipeline.cleanup_enabled).lower()}",
         f"max_concurrent_videos = {config.pipeline.max_concurrent_videos}",
@@ -1378,6 +1391,8 @@ def _config_to_dict(config: HavenConfig, mask_secrets: bool = True) -> dict[str,
             "synapse_exclude_provider_ids": config.pipeline.synapse_exclude_provider_ids,
             "synapse_car_temp_dir": config.pipeline.synapse_car_temp_dir,
             "provider_health_interval": config.pipeline.provider_health_interval,
+            "fbl_progress_db_path": config.pipeline.fbl_progress_db_path,
+            "fbl_leaf_concurrency": config.pipeline.fbl_leaf_concurrency,
             "sync_enabled": config.pipeline.sync_enabled,
             "encrypt_cid_for_arkiv": config.pipeline.encrypt_cid_for_arkiv,
             "cleanup_enabled": config.pipeline.cleanup_enabled,
