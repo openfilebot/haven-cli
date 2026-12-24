@@ -1628,7 +1628,17 @@ class UploadStep(ConditionalStep):
             return "permanent"
         if any(p in msg for p in (
                 "failed to store", "did not commit", "not committed to warm",
-                "failed to store piece", "store failed")):
+                "failed to store piece", "store failed",
+                # Wrapper commit failures: the provider accepted the bytes
+                # but failed to add the piece / create its data set on
+                # chain (e.g. PDP CleanupDepositRequired()). Attribution
+                # is provider-side, so this must strike the provider —
+                # misclassifying it as transport_unknown retries the same
+                # provider forever with no reputation effect.
+                "failed to commit", "failed to add pieces",
+                "failed to create data set", "failed to create dataset",
+                "cleanupdepositrequired", "cleanup deposit",
+                "data is stored but not on-chain")):
             return "provider_store"
         # RPC failures, bridge failures, timeouts (incl. account-summary),
         # connection resets — and anything unrecognised — are transport

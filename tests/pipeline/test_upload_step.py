@@ -1212,6 +1212,14 @@ class TestFblCheckpointSemantics:
             RuntimeError("EIP2612: invalid signature")) == "payment_wallet"
         assert step._classify_fbl_error(
             RuntimeError("SP 72 failed to store")) == "provider_store"
+        # Live SP24 failure shape: bytes stored, on-chain commit refused
+        # (CleanupDepositRequired). Provider-side -> provider_store.
+        assert step._classify_fbl_error(RuntimeError(
+            "Upload failed: Failed to commit on primary provider 24 "
+            "(https://pdp.sp-playground.xyz) - data is stored but not "
+            "on-chain\n\nDetails: Failed to add pieces.\n\nDetails: "
+            "Failed to create data set.\n\nDetails: PDP Verifier\n"
+            "CleanupDepositRequired()")) == "provider_store"
         assert step._classify_fbl_error(
             RuntimeError("RPC request failed")) == "transport_unknown"
         assert step._classify_fbl_error(
