@@ -1006,25 +1006,12 @@ class BitTorrentPlugin(ArchiverPlugin):
             min_video_size = self._bt_config.min_video_size
             max_video_size = self._bt_config.max_video_size
 
-            # Plan item 6: the real binding limit is MAX_UPLOAD_SIZE (~1 GiB)
-            # on the projected encrypted+CAR size in synapse-wrapper.ts, not
-            # the static 50 GB max_video_size. Derive the largest plaintext
-            # video that still fits and cap BEFORE download bandwidth is spent.
-            from haven_cli.pipeline.upload_limits import (
-                max_plaintext_size,
-                max_upload_size,
-            )
-            upload_cap_plain = max_plaintext_size(encryption_enabled=True)
-            effective_max_video_size = min(max_video_size, upload_cap_plain)
-            if upload_cap_plain < max_video_size:
-                logger.info(
-                    "Applying Filecoin upload size gate: max plaintext video "
-                    "%d bytes (MAX_UPLOAD_SIZE=%d), below configured "
-                    "max_video_size=%d.",
-                    upload_cap_plain,
-                    max_upload_size(),
-                    max_video_size,
-                )
+            # The MAX_UPLOAD_SIZE (~1 GiB) cap is per-piece, not per-file:
+            # files over it take the FBL multi-piece layout at upload
+            # (upload_limits.fbl_required). Capping downloads at the
+            # single-piece plaintext limit starved FBL, so the download
+            # gate is the operator-configured max_video_size only.
+            effective_max_video_size = max_video_size
 
             selected_files, skipped_files = self._select_video_files(
                 files,
@@ -1058,12 +1045,10 @@ class BitTorrentPlugin(ArchiverPlugin):
                 )
                 logger.info(
                     "No video files within size limits: %s "
-                    "(effective max=%d bytes, Filecoin "
-                    "MAX_UPLOAD_SIZE=%d bytes, configured "
+                    "(effective max=%d bytes, configured "
                     "max_video_size=%d bytes)",
                     detail,
                     effective_max_video_size,
-                    max_upload_size(),
                     max_video_size,
                 )
                 skip_reason = (

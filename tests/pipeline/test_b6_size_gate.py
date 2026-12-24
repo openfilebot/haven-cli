@@ -20,6 +20,35 @@ from haven_cli.pipeline.upload_limits import (
 )
 
 
+class TestDownloadGate:
+    def test_oversize_file_eligible_under_configured_max(self):
+        """The bittorrent download gate must not cap at the single-piece
+        plaintext limit; oversize files flow to ingest/upload (FBL)."""
+        from haven_cli.plugins.builtin.bittorrent.plugin import BitTorrentPlugin
+
+        class FakeFiles:
+            def __init__(self, entries):
+                self._e = entries
+
+            def num_files(self):
+                return len(self._e)
+
+            def file_path(self, i):
+                return self._e[i][0]
+
+            def file_size(self, i):
+                return self._e[i][1]
+
+        plugin = object.__new__(BitTorrentPlugin)
+        big = max_plaintext_size(True) + 1048576
+        files = FakeFiles([("big.mp4", big)])
+        eligible, skipped = plugin._select_video_files(
+            files, [".mp4"], 10485760, 53687091200, mode="all"
+        )
+        assert eligible and eligible[0][2] == big
+        assert not skipped
+
+
 class TestSharedConstants:
     def test_constants_match_wrapper(self):
         # These are the literals in js-services/synapse-wrapper.ts.
