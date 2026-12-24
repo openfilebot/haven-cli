@@ -685,6 +685,25 @@ class TestUploadStepFblResumable:
             [2, 9], exclude=set(), store=rep, used={2: 3})
         assert later == 9
 
+    def test_sustained_fanout_keeps_slower_provider_in_rotation(
+            self, tmp_path):
+        # Late in a long run the leader's totals are large (noise
+        # scale ~0.03) while a slower provider sits 0.22 behind with
+        # thin evidence — outside the pure noise band. The 0.25
+        # absolute floor must still tie it in so counts-based
+        # spreading keeps rotating to it instead of pinning.
+        from haven_cli.pipeline.steps.upload_step import UploadStep
+
+        step = UploadStep(config={"network_mode": "testnet"})
+        rep = _reputation(tmp_path)
+        for _ in range(30):
+            rep.record_outcome(2, success=True)
+        for _ in range(2):
+            rep.record_outcome(9, success=True)
+        pid = step._best_leaf_provider(
+            [2, 9], exclude=set(), store=rep, used={2: 10, 9: 1})
+        assert pid == 9
+
 
 def _sha_of(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()

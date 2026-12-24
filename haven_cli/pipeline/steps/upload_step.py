@@ -1747,10 +1747,14 @@ class UploadStep(ConditionalStep):
         # distinct providers, and one Laplace success moves a fresh
         # provider 0.5 -> 0.667. A provider counts as tied with the
         # best when its gap is within the noise scale of either score
-        # (floor 0.02); providers with no recorded outcomes count as
-        # tied while the leader's evidence is thin, so each gets
-        # explored. A meaningful, well-evidenced reputation gap
-        # still always wins.
+        # or within 0.25 absolute — the floor keeps fan-out sustained
+        # over a long run once leaves have landed on a few providers:
+        # as totals grow the noise scale shrinks below one-success
+        # steps, which would otherwise strand a slower provider
+        # outside the tie set permanently. Providers with no recorded
+        # outcomes count as tied while the leader's evidence is thin,
+        # so each gets explored. A gap beyond the band (failing or
+        # well-evidenced inferior providers) still always loses.
         # Spreading: among tied providers prefer the one holding the
         # fewest leaves of this file (counts), then smallest id. A
         # plain used/not-used set re-pins to the smallest id once every
@@ -1764,7 +1768,7 @@ class UploadStep(ConditionalStep):
         best_pid = max(pool, key=lambda q: scores[q])
         tol_best = _tol(best_pid)
         tied = [p for p in pool
-                if scores[p] >= best - max(0.02, _tol(p), tol_best)
+                if scores[p] >= best - max(0.25, _tol(p), tol_best)
                 # Unexplored providers auto-tie while the leader's
                 # evidence is thin (<~5 outcomes, decay makes exact
                 # thresholds fuzzy) or once the leader already holds
