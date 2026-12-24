@@ -1751,15 +1751,6 @@ class UploadStep(ConditionalStep):
         # tied while the leader's evidence is thin, so each gets
         # explored. A meaningful, well-evidenced reputation gap
         # still always wins.
-        best_pid = max(pool, key=lambda q: scores[q])
-        tol_best = _tol(best_pid)
-        tied = [p for p in pool
-                if scores[p] >= best - max(0.02, _tol(p), tol_best)
-                # Unexplored providers auto-tie only while even the
-                # best provider's evidence is thin (<~5 outcomes,
-                # decay makes exact thresholds fuzzy); a
-                # well-evidenced leader keeps priority over unknowns.
-                or (not known[p] and totals[best_pid] < 4.5)]
         # Spreading: among tied providers prefer the one holding the
         # fewest leaves of this file (counts), then smallest id. A
         # plain used/not-used set re-pins to the smallest id once every
@@ -1770,6 +1761,19 @@ class UploadStep(ConditionalStep):
                 counts = {int(k): int(v) for k, v in used.items()}
             else:
                 counts = {int(p): 1 for p in used}
+        best_pid = max(pool, key=lambda q: scores[q])
+        tol_best = _tol(best_pid)
+        tied = [p for p in pool
+                if scores[p] >= best - max(0.02, _tol(p), tol_best)
+                # Unexplored providers auto-tie while the leader's
+                # evidence is thin (<~5 outcomes, decay makes exact
+                # thresholds fuzzy) or once the leader already holds
+                # a leaf of this file — the leader keeps the first
+                # pick, then exploration fans out. A well-evidenced
+                # leader holding nothing yet keeps priority.
+                or (not known[p]
+                    and (totals[best_pid] < 4.5
+                         or counts.get(best_pid, 0) >= 1))]
         if counts:
             return min(tied, key=lambda p: (counts.get(p, 0), p))
         return min(tied)

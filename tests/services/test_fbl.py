@@ -667,6 +667,24 @@ class TestUploadStepFblResumable:
             [2, 9], exclude=set(), store=rep, used={2: 10, 9: 0})
         assert pid == 2
 
+    def test_unknown_explored_once_leader_holds_leaf(self, tmp_path):
+        # Live proving run shape: SP 2 raced to 8 successes (score
+        # 0.9) from the three concurrent first picks while SP 9 stayed
+        # unknown. The leader must win the first pick, but once it
+        # holds leaves the unknown provider gets explored instead of
+        # being starved by the score gap forever.
+        from haven_cli.pipeline.steps.upload_step import UploadStep
+
+        step = UploadStep(config={"network_mode": "testnet"})
+        rep = _reputation(tmp_path)
+        for _ in range(8):
+            rep.record_outcome(2, success=True)
+        first = step._best_leaf_provider([2, 9], exclude=set(), store=rep)
+        assert first == 2
+        later = step._best_leaf_provider(
+            [2, 9], exclude=set(), store=rep, used={2: 3})
+        assert later == 9
+
 
 def _sha_of(payload: bytes) -> str:
     return hashlib.sha256(payload).hexdigest()
