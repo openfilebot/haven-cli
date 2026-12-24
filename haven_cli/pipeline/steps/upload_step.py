@@ -1724,7 +1724,13 @@ class UploadStep(ConditionalStep):
             except Exception:
                 scores[pid] = 0.5
         best = max(scores.values())
-        tied = [p for p in pool if scores[p] == best]
+        # "Otherwise equal" scores (plan §3): reputation scores decay
+        # continuously, so float-exact ties essentially never occur for
+        # distinct providers (SP 2 vs SP 9 differed by 2e-6 on arrival,
+        # which pinned every worker to SP 2). Scores within 0.02 count
+        # as equal for the spreading preference; a meaningful reputation
+        # gap still always wins.
+        tied = [p for p in pool if scores[p] >= best - 0.02]
         if used:
             unused = [p for p in tied if p not in used]
             if unused:
