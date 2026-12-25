@@ -1705,7 +1705,8 @@ class UploadStep(ConditionalStep):
 
     def _best_leaf_provider(self, candidates: List[int], *,
                             exclude: set, store: Any,
-                            used: Optional[Any] = None) -> Optional[int]:
+                            used: Optional[Any] = None,
+                            explore_unknowns: bool = True) -> Optional[int]:
         """Best-reputation provider for one leaf (plan §3).
 
         Quarantined/excluded providers are skipped; reputation order
@@ -1785,7 +1786,14 @@ class UploadStep(ConditionalStep):
                 # a leaf of this file — the leader keeps the first
                 # pick, then exploration fans out. A well-evidenced
                 # leader holding nothing yet keeps priority.
-                or (not known[p]
+                # Callers bound exploration per leaf/run
+                # (explore_unknowns=False): without a bound, every
+                # count-0 unknown wins the tie-break over proven
+                # providers, so a run burns its attempt budgets
+                # exhaustively probing dud providers that fail
+                # commits instead of consolidating on reliable ones.
+                or (explore_unknowns
+                    and not known[p]
                     and (totals[best_pid] < 4.5
                          or counts.get(best_pid, 0) >= 1))]
         if counts:
@@ -1801,7 +1809,8 @@ class UploadStep(ConditionalStep):
     def _pick_leaf_provider_for_file(self, candidates: List[int], *,
                                      exclude: set, store: Any,
                                      fbl_store: Any,
-                                     file_sha256: str) -> Optional[int]:
+                                     file_sha256: str,
+                                     explore_unknowns: bool = True) -> Optional[int]:
         """``_best_leaf_provider`` plus the equal-score spreading rule
         against providers already holding leaves of this file (counts,
         so spreading keeps balancing instead of re-pinning)."""
@@ -1814,7 +1823,8 @@ class UploadStep(ConditionalStep):
         except Exception:
             used = {}
         return self._best_leaf_provider(candidates, exclude=exclude,
-                                        store=store, used=used)
+                                        store=store, used=used,
+                                        explore_unknowns=explore_unknowns)
 
     async def _probe_leaf_piece(self, piece_cid: str,
                                 provider_id: Optional[int] = None,
@@ -1955,6 +1965,20 @@ class UploadStep(ConditionalStep):
                 strike=strike, leaf_offset=offset, leaf_length=length,
                 leaf_cid=expected_leaf_cid)
 
+        # Bounded exploration: an unknown provider that double-strikes
+        # stops exploration for this leaf, and three such providers in
+        # one run stop it run-wide — later leaves consolidate on proven
+        # providers instead of probing every dud candidate.
+        leaf_unknown_failed = False
+        attempt_was_exploration = False
+
+        def _note_unknown_double_strike(blamed: Any, strikes: int) -> None:
+            nonlocal leaf_unknown_failed
+            if attempt_was_exploration and strikes >= 2 and blamed is not None:
+                leaf_unknown_failed = True
+                run_state.setdefault(
+                    "unknown_double_struck", set()).add(int(blamed))
+
         for attempt in range(1, max_attempts + 1):
             attempts_used = attempts_base + attempt
             provider = forced_provider
@@ -1963,7 +1987,20 @@ class UploadStep(ConditionalStep):
                 provider = self._pick_leaf_provider_for_file(
                     candidates, exclude=run_state["excluded"],
                     store=rep_store, fbl_store=store,
-                    file_sha256=file_sha256)
+                    file_sha256=file_sha256,
+                    explore_unknowns=(
+                        not leaf_unknown_failed
+                        and len(run_state.setdefault(
+                            "unknown_double_struck", set())) < 3))
+                attempt_was_exploration = False
+                if provider is not None and rep_store is not None:
+                    try:
+                        sc = rep_store.score(int(provider))
+                        attempt_was_exploration = (
+                            float(getattr(sc, "successes", 0.0))
+                            + float(getattr(sc, "failures", 0.0))) < 0.5
+                    except Exception:
+                        attempt_was_exploration = False
             # Slice this attempt's span to the worker's own temp file.
             try:
                 sliced_cid = self._slice_leaf_file(
@@ -2009,6 +2046,7 @@ class UploadStep(ConditionalStep):
                         self._record_fbl_provider_failure(rep_store, provider)
                         strikes = self._note_provider_strike(
                             run_state, provider, index)
+                        _note_unknown_double_strike(provider, strikes)
                         if strikes < 2:
                             # Two-strike rule: one store failure does
                             # not abandon the provider — retry it once
@@ -2064,7 +2102,10 @@ class UploadStep(ConditionalStep):
                                 strike=True)
                 if provider_id is not None:
                     self._record_fbl_provider_failure(rep_store, provider_id)
-                    self._note_provider_strike(run_state, provider_id, index)
+                    _note_unknown_double_strike(
+                        provider_id,
+                        self._note_provider_strike(
+                            run_state, provider_id, index))
                 if attempt < max_attempts:
                     await asyncio.sleep(self._fbl_backoff(attempt))
                 continue
@@ -2092,7 +2133,10 @@ class UploadStep(ConditionalStep):
                     blamed = provider_id if provider_id is not None else provider
                     if blamed is not None:
                         self._record_fbl_provider_failure(rep_store, blamed)
-                        self._note_provider_strike(run_state, blamed, index)
+                        _note_unknown_double_strike(
+                            blamed,
+                            self._note_provider_strike(
+                                run_state, blamed, index))
                     if attempt < max_attempts:
                         await asyncio.sleep(self._fbl_backoff(attempt))
                     continue
@@ -2132,7 +2176,10 @@ class UploadStep(ConditionalStep):
                     index, provider_id, piece)
                 self._record_fbl_provider_failure(rep_store, provider_id)
                 store.discard_leaf(file_sha256, index)
-                self._note_provider_strike(run_state, provider_id, index)
+                _note_unknown_double_strike(
+                    provider_id,
+                    self._note_provider_strike(
+                        run_state, provider_id, index))
                 last_error = RuntimeError(
                     f"FBL leaf {index}: provider {provider_id} does not "
                     f"serve committed piece {piece}")

@@ -685,6 +685,23 @@ class TestUploadStepFblResumable:
             [2, 9], exclude=set(), store=rep, used={2: 3})
         assert later == 9
 
+    def test_exploration_bounded_when_disabled(self, tmp_path):
+        # Once a run's exploration budget is spent (unknowns kept
+        # double-striking), picks must consolidate on the proven
+        # provider instead of probing the next unknown — live runs
+        # showed unbounded exploration burning every leaf's budget
+        # on commit-failing dud providers.
+        from haven_cli.pipeline.steps.upload_step import UploadStep
+
+        step = UploadStep(config={"network_mode": "testnet"})
+        rep = _reputation(tmp_path)
+        for _ in range(8):
+            rep.record_outcome(2, success=True)
+        pid = step._best_leaf_provider(
+            [2, 9], exclude=set(), store=rep, used={2: 3},
+            explore_unknowns=False)
+        assert pid == 2
+
     def test_sustained_fanout_keeps_slower_provider_in_rotation(
             self, tmp_path):
         # Late in a long run the leader's totals are large (noise
