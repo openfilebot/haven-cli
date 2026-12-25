@@ -25,7 +25,11 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from haven_cli.config import get_config
-from haven_cli.crypto.gate_metadata import merge_encrypt_result_gate
+from haven_cli.crypto.gate_metadata import (
+    gate_metadata_any_to_json,
+    is_gate_metadata_any,
+    merge_encrypt_result_gate,
+)
 from haven_cli.database.connection import get_db_session
 from haven_cli.database.repositories import VideoRepository
 from haven_cli.js_runtime.bridge import JSRuntimeBridge
@@ -370,7 +374,13 @@ class UploadStep(ConditionalStep):
         # Chemistry rule: terminal upload failure makes .encrypted/.meta
         # waste — encrypt cannot reuse them, a rerun re-encrypts from the
         # original (which is deliberately kept for exactly that rerun).
-        if disposal_enabled(context, self._config):
+        # Exception: when an FBL upload parked with a live resumable
+        # checkpoint, keep the .encrypted file on disk so the resumed run
+        # hashes the identical ciphertext and continues from the first
+        # missing leaf instead of re-encrypting from scratch.
+        if disposal_enabled(context, self._config) and not context.get_step_data(
+            "upload", "fbl_checkpoint_preserved", False
+        ):
             waste_paths(
                 [
                     context.encrypted_video_path,
@@ -624,12 +634,30 @@ class UploadStep(ConditionalStep):
             )
             
             # Upload to Filecoin (uses _js_call_with_retry internally)
+            resume_desc = context.options.get("_fbl_resume")
+            expected_fbl_sha256 = (
+                str(resume_desc.get("file_sha256"))
+                if isinstance(resume_desc, dict) and resume_desc.get("file_sha256")
+                else None
+            )
+            fbl_state: Dict[str, Any] = {}
             try:
                 upload_result = await self._upload_to_filecoin(
                     video_path,
                     filecoin_config,
                     context.encryption_metadata,
                     on_progress,
+                    video_id=context.video_id,
+                    original_hash=(
+                        context.get_step_data("encrypt", "original_hash")
+                        or context.original_hash
+                    ),
+                    metadata_path=context.get_step_data("encrypt", "metadata_path"),
+                    data_to_encrypt_hash=context.get_step_data(
+                        "encrypt", "data_to_encrypt_hash"
+                    ),
+                    expected_fbl_sha256=expected_fbl_sha256,
+                    fbl_state=fbl_state,
                 )
             except _RetrievabilityNotConfirmed as exc:
                 # Committed but not (yet) retrievable: park it in the
@@ -651,6 +679,12 @@ class UploadStep(ConditionalStep):
                         filecoin_uploaded_at=exc.result.get(
                             "filecoin_uploaded_at"),
                     ))
+                raise
+            except Exception:
+                if fbl_state.get("checkpoint_preserved"):
+                    context.set_step_data(
+                        "upload", "fbl_checkpoint_preserved", True
+                    )
                 raise
 
             # Item 12: record which dataset this epoch used, so the next
@@ -1117,6 +1151,158 @@ class UploadStep(ConditionalStep):
                     pass
         return flipped
 
+    @staticmethod
+    def _hash_file_sha256(path: str) -> str:
+        """Streaming SHA-256 hex digest of *path*."""
+        import hashlib
+
+        digest = hashlib.sha256()
+        with open(path, "rb") as fh:
+            while True:
+                chunk = fh.read(1 << 20)
+                if not chunk:
+                    break
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    def _verify_fbl_checkpoint_on_disk(
+        self, up: Dict[str, Any],
+    ) -> tuple[bool, Optional[str], bool, str, str]:
+        """Verify a resumable FBL checkpoint against stored bytes on disk.
+
+        Returns ``(valid, verified_path, is_encrypted, reason, error_class)``.
+        Enforces Option 3: if the recorded ciphertext is missing or its
+        SHA-256 does not match ``file_sha256``, the caller abandons the
+        checkpoint instead of silently minting a new identity.
+        """
+        expected_sha = str(up.get("file_sha256") or "").strip()
+        source_path = str(up.get("source_path") or "").strip()
+        ciphertext_path = str(up.get("ciphertext_path") or "").strip()
+        has_enc_meta = bool(up.get("encryption_metadata_json"))
+
+        def _safe_hash(candidate_path: str) -> Optional[str]:
+            try:
+                return self._hash_file_sha256(candidate_path)
+            except FileNotFoundError:
+                return None
+
+        if ciphertext_path:
+            if not os.path.isfile(ciphertext_path):
+                return (
+                    False,
+                    None,
+                    True,
+                    f"Recorded ciphertext file missing on disk: {ciphertext_path}",
+                    "ciphertext_missing",
+                )
+            actual_sha = _safe_hash(ciphertext_path)
+            if actual_sha is None:
+                return (
+                    False,
+                    None,
+                    True,
+                    f"Recorded ciphertext file missing on disk: {ciphertext_path}",
+                    "ciphertext_missing",
+                )
+            if actual_sha != expected_sha:
+                return (
+                    False,
+                    None,
+                    True,
+                    f"Ciphertext SHA-256 mismatch for {ciphertext_path}: "
+                    f"expected {expected_sha}, got {actual_sha}",
+                    "ciphertext_mismatch",
+                )
+            return True, ciphertext_path, True, "", ""
+
+        if has_enc_meta:
+            default_enc = f"{source_path}.encrypted" if source_path else ""
+            if not default_enc or not os.path.isfile(default_enc):
+                return (
+                    False,
+                    None,
+                    True,
+                    f"Encrypted file missing on disk: {default_enc or source_path}",
+                    "ciphertext_missing",
+                )
+            actual_sha = _safe_hash(default_enc)
+            if actual_sha is None:
+                return (
+                    False,
+                    None,
+                    True,
+                    f"Encrypted file missing on disk: {default_enc}",
+                    "ciphertext_missing",
+                )
+            if actual_sha != expected_sha:
+                return (
+                    False,
+                    None,
+                    True,
+                    f"Ciphertext SHA-256 mismatch for {default_enc}: "
+                    f"expected {expected_sha}, got {actual_sha}",
+                    "ciphertext_mismatch",
+                )
+            return True, default_enc, True, "", ""
+
+        # Legacy v1 checkpoint (no ciphertext_path/encryption_metadata_json)
+        # or unencrypted FBL upload: check sibling .encrypted first, then source.
+        default_enc = f"{source_path}.encrypted" if source_path else ""
+        if default_enc and os.path.isfile(default_enc):
+            enc_sha = _safe_hash(default_enc)
+            if enc_sha == expected_sha:
+                return True, default_enc, True, "", ""
+            if source_path and os.path.isfile(source_path):
+                src_sha = _safe_hash(source_path)
+                if src_sha == expected_sha:
+                    return True, source_path, False, "", ""
+            if enc_sha is None:
+                return (
+                    False,
+                    None,
+                    True,
+                    f"Encrypted file missing on disk: {default_enc}",
+                    "ciphertext_missing",
+                )
+            return (
+                False,
+                None,
+                True,
+                f"Ciphertext SHA-256 mismatch for {default_enc}: "
+                f"expected {expected_sha}, got {enc_sha}",
+                "ciphertext_mismatch",
+            )
+
+        if source_path and os.path.isfile(source_path):
+            src_sha = _safe_hash(source_path)
+            if src_sha == expected_sha:
+                return True, source_path, False, "", ""
+            if src_sha is None:
+                return (
+                    False,
+                    None,
+                    False,
+                    f"Source file missing on disk: {source_path}",
+                    "ciphertext_missing",
+                )
+            return (
+                False,
+                None,
+                False,
+                f"Stored bytes SHA-256 mismatch for {source_path} "
+                f"(expected {expected_sha}, got {src_sha}; "
+                "recorded .encrypted file may be missing)",
+                "ciphertext_mismatch",
+            )
+
+        return (
+            False,
+            None,
+            False,
+            f"Source and ciphertext files missing on disk for {source_path}",
+            "ciphertext_missing",
+        )
+
     async def drain_fbl_progress(
         self, *, include_topup: bool = True,
     ) -> List[Dict[str, Any]]:
@@ -1124,13 +1310,15 @@ class UploadStep(ConditionalStep):
 
         Services the FBL progress store the way the retrievability sink
         drain services dishes (plan §6): checkpoints older than 30 days
-        are dropped, ``pending_verification`` leaves are re-probed
-        (transport unknowns consume nothing; definitive misses discard
-        the commitment so the leaf re-uploads elsewhere), parked /
-        in-progress uploads are returned for pipeline requeue, and
-        completed uploads below the copy target are topped up per leaf
-        (bounded per drain). Never raises: a drain failure must not
-        block the job or health tick that triggered it.
+        are dropped, orphaned checkpoints whose ciphertext is missing or
+        mismatched are marked terminally ``abandoned``,
+        ``pending_verification`` leaves are re-probed (transport unknowns
+        consume nothing; definitive misses discard the commitment so the
+        leaf re-uploads elsewhere), parked / in-progress uploads are
+        returned for pipeline requeue, and completed uploads below the
+        copy target are topped up per leaf (bounded per drain). Never
+        raises: a drain failure must not block the job or health tick
+        that triggered it.
         """
         store = None
         rep_store = None
@@ -1148,6 +1336,35 @@ class UploadStep(ConditionalStep):
             except Exception:
                 rep_store = None
 
+            # 0. Guardrail (Option 3): validate every resumable checkpoint's
+            # recorded stored bytes on disk before probing or requeuing.
+            # Missing or mismatched ciphertext transitions the checkpoint to
+            # terminal 'abandoned' instead of leaving a zombie in_progress row.
+            valid_resumable: List[tuple[Dict[str, Any], Optional[str], bool]] = []
+            for up in store.resumable_uploads():
+                sha = str(up["file_sha256"])
+                path = up.get("source_path")
+                if not path:
+                    logger.warning(
+                        "FBL drain: checkpoint %s has no source path; "
+                        "cannot requeue", sha[:12])
+                    continue
+                valid, verified_path, is_encrypted, reason, error_class = (
+                    await asyncio.to_thread(
+                        self._verify_fbl_checkpoint_on_disk, up
+                    )
+                )
+                if not valid:
+                    store.abandon_upload(
+                        sha, reason=reason, error_class=error_class
+                    )
+                    logger.warning(
+                        "FBL drain: abandoning orphaned checkpoint %s "
+                        "(source=%s, state=%s): %s",
+                        sha[:12], path, up.get("state"), reason)
+                    continue
+                valid_resumable.append((up, verified_path, is_encrypted))
+
             # Best-effort connect so probes work on a fresh bridge.
             try:
                 rpc_url = self._config.get("filecoin_rpc_url") or (
@@ -1159,8 +1376,8 @@ class UploadStep(ConditionalStep):
             except Exception as exc:
                 logger.debug("FBL drain connect skipped/failed: %s", exc)
 
-            # 1. Re-probe pending_verification leaves of resumable uploads.
-            for up in store.resumable_uploads():
+            # 1. Re-probe pending_verification leaves of valid resumable uploads.
+            for up, _verified_path, _is_encrypted in valid_resumable:
                 sha = str(up["file_sha256"])
                 rows = {int(r["leaf_index"]): r for r in store.leaves(sha)}
                 for idx in store.unverified_leaf_indexes(sha):
@@ -1190,21 +1407,34 @@ class UploadStep(ConditionalStep):
                         store.discard_leaf(sha, idx)
                     # None (transport unknown) consumes nothing.
 
-            # 2. Requeue descriptors for resumable uploads.
+            # 2. Requeue descriptors for valid resumable uploads.
             requeue: List[Dict[str, Any]] = []
-            for up in store.resumable_uploads():
-                path = up.get("source_path")
-                if not path:
-                    logger.warning(
-                        "FBL drain: checkpoint %s has no source path; "
-                        "cannot requeue", str(up["file_sha256"])[:12])
-                    continue
-                requeue.append({
-                    "file_sha256": str(up["file_sha256"]),
-                    "source_path": str(path),
+            db_path_str = str(store._path) if store._path is not None else None
+            for up, verified_path, is_encrypted in valid_resumable:
+                sha = str(up["file_sha256"])
+                path = str(up["source_path"])
+                desc: Dict[str, Any] = {
+                    "file_sha256": sha,
+                    "source_path": path,
+                    "ciphertext_path": verified_path if is_encrypted else None,
+                    "encrypted": is_encrypted,
                     "video_id": up.get("video_id"),
                     "state": up.get("state"),
-                })
+                    "encryption_metadata_json": up.get("encryption_metadata_json"),
+                    "encryption_iv": up.get("encryption_iv"),
+                    "original_hash": up.get("original_hash"),
+                    "metadata_path": up.get("metadata_path"),
+                    "data_to_encrypt_hash": up.get("data_to_encrypt_hash"),
+                }
+                if db_path_str:
+                    desc["fbl_progress_db_path"] = db_path_str
+                logger.info(
+                    "FBL drain: queueing resume for existing identity %s "
+                    "(source=%s, ciphertext=%s, state=%s)",
+                    sha[:12], path,
+                    desc["ciphertext_path"] or "(unencrypted)",
+                    up.get("state"))
+                requeue.append(desc)
 
             # 3. Per-leaf top-up of completed uploads (bounded/drain).
             # Kickoff drains pass include_topup=False: top-up units take
@@ -1281,11 +1511,14 @@ class UploadStep(ConditionalStep):
                     break
                 sha = str(up["file_sha256"])
                 source_path = str(up.get("source_path") or "")
-                # Stored bytes: the ciphertext sibling when encryption
-                # produced one, else the recorded path itself. Every
-                # candidate is CID-validated per leaf below.
+                recorded_ct = str(up.get("ciphertext_path") or "")
+                # Stored bytes: the recorded ciphertext path or sibling when
+                # encryption produced one, else the recorded source path.
+                # Every candidate is CID-validated per leaf below.
                 stored_candidates = [
-                    p for p in (f"{source_path}.encrypted", source_path)
+                    p for p in dict.fromkeys(
+                        (recorded_ct, f"{source_path}.encrypted", source_path)
+                    )
                     if p and os.path.exists(p)]
                 if not stored_candidates:
                     logger.warning(
@@ -2359,7 +2592,14 @@ class UploadStep(ConditionalStep):
         exclude_ids: Optional[set] = None,
         target_copies: int = 1,
         video_path: Optional[str] = None,
+        video_id: Optional[int] = None,
         job_id: Optional[int] = None,
+        encryption_metadata: Optional[EncryptionMetadata] = None,
+        original_hash: Optional[str] = None,
+        metadata_path: Optional[str] = None,
+        data_to_encrypt_hash: Optional[str] = None,
+        expected_fbl_sha256: Optional[str] = None,
+        fbl_state: Optional[Dict[str, Any]] = None,
     ):
         """Slice oversize stored bytes into leaf pieces under one FBL root,
         resumably (plan §2).
@@ -2386,7 +2626,13 @@ class UploadStep(ConditionalStep):
                 config=config, reputation_store=reputation_store,
                 candidates=candidates, pinned_ids=pinned_ids,
                 exclude_ids=exclude_ids, target_copies=target_copies,
-                video_path=video_path, job_id=job_id)
+                video_path=video_path, video_id=video_id, job_id=job_id,
+                encryption_metadata=encryption_metadata,
+                original_hash=original_hash,
+                metadata_path=metadata_path,
+                data_to_encrypt_hash=data_to_encrypt_hash,
+                expected_fbl_sha256=expected_fbl_sha256,
+                fbl_state=fbl_state)
 
     async def _upload_fbl_locked(
         self,
@@ -2404,7 +2650,14 @@ class UploadStep(ConditionalStep):
         exclude_ids: Optional[set],
         target_copies: int,
         video_path: Optional[str],
+        video_id: Optional[int],
         job_id: Optional[int],
+        encryption_metadata: Optional[EncryptionMetadata] = None,
+        original_hash: Optional[str] = None,
+        metadata_path: Optional[str] = None,
+        data_to_encrypt_hash: Optional[str] = None,
+        expected_fbl_sha256: Optional[str] = None,
+        fbl_state: Optional[Dict[str, Any]] = None,
     ):
         import shutil
         import tempfile
@@ -2422,15 +2675,117 @@ class UploadStep(ConditionalStep):
             cfg.get("network_mode")
             or self._config.get("network_mode", "testnet"))
         leaf_size = int(spans[0][1]) if spans else 0
+        file_size = os.path.getsize(file_to_upload)
+        effective_source_path = video_path or file_to_upload
         store = self._fbl_progress_store(cfg)
         tmpdir = tempfile.mkdtemp(prefix="haven-fbl-")
         try:
+            # Belt-and-suspenders Option 3 guardrail: if this run was
+            # requeued to resume an explicit checkpoint identity and the
+            # file we are about to upload hashes differently, abandon the
+            # orphaned checkpoint instead of silently minting a second row.
+            if expected_fbl_sha256 and expected_fbl_sha256 != file_sha256:
+                reason = (
+                    f"Ciphertext SHA-256 mismatch on FBL resume for "
+                    f"{file_to_upload}: expected {expected_fbl_sha256}, "
+                    f"got {file_sha256}"
+                )
+                store.abandon_upload(
+                    expected_fbl_sha256,
+                    reason=reason,
+                    error_class="ciphertext_mismatch",
+                )
+                logger.warning(
+                    "Abandoning orphaned FBL checkpoint %s: %s",
+                    expected_fbl_sha256[:12], reason)
+                raise _FblRunAborted(reason, "permanent")
+
+            # Abandon any older orphaned resumable checkpoints for the same
+            # source_path whose recorded ciphertext no longer exists or was
+            # superseded by this file path with a different hash.
+            for other in store.find_resumable_by_source_path(effective_source_path):
+                other_sha = str(other["file_sha256"])
+                if other_sha == file_sha256:
+                    continue
+                other_ct = other.get("ciphertext_path")
+                if other_ct in (None, file_to_upload) or not os.path.isfile(str(other_ct)):
+                    orphan_reason = (
+                        f"Superseded by new upload identity {file_sha256[:12]} "
+                        f"for {effective_source_path}"
+                    )
+                    store.abandon_upload(
+                        other_sha,
+                        reason=orphan_reason,
+                        error_class="ciphertext_mismatch",
+                    )
+                    logger.warning(
+                        "Abandoning orphaned FBL checkpoint %s (source=%s): %s",
+                        other_sha[:12], effective_source_path, orphan_reason)
+
+            # Extract encryption metadata to persist alongside the checkpoint
+            # so a restart/requeue can restore EncryptionMetadata + pt_hash
+            # without re-encrypting.
+            ciphertext_path: Optional[str] = None
+            encryption_metadata_json: Optional[str] = None
+            encryption_iv: Optional[str] = None
+            if encryption_metadata is not None:
+                ciphertext_path = (
+                    encryption_metadata.ciphertext or file_to_upload
+                )
+                if is_gate_metadata_any(encryption_metadata.gate):
+                    encryption_metadata_json = gate_metadata_any_to_json(
+                        encryption_metadata.gate
+                    )
+                if encryption_metadata.iv:
+                    encryption_iv = encryption_metadata.iv
+
+            existing_before = store.get_upload(file_sha256)
+            resuming_existing = (
+                existing_before is not None
+                and existing_before.get("state") != "abandoned"
+                and int(existing_before["file_size"]) == int(file_size)
+                and int(existing_before["leaf_size"]) == int(leaf_size)
+                and int(existing_before["leaf_count"]) == int(len(spans))
+            )
+
             store.get_or_create_upload(
                 file_sha256=file_sha256,
-                file_size=os.path.getsize(file_to_upload),
+                file_size=file_size,
                 leaf_size=leaf_size, leaf_count=len(spans),
-                source_path=video_path or file_to_upload,
-                job_id=job_id if job_id is not None else self._job_id)
+                source_path=effective_source_path,
+                video_id=video_id,
+                job_id=job_id if job_id is not None else self._job_id,
+                ciphertext_path=ciphertext_path,
+                encryption_metadata_json=encryption_metadata_json,
+                encryption_iv=encryption_iv,
+                original_hash=original_hash,
+                metadata_path=metadata_path,
+                data_to_encrypt_hash=data_to_encrypt_hash,
+            )
+
+            if resuming_existing:
+                assert existing_before is not None
+                logger.info(
+                    "FBL upload resuming existing identity %s (prev_state=%s, "
+                    "committed_leaves=%d/%d, missing=%d, unverified=%d, file=%s)",
+                    file_sha256[:12],
+                    existing_before.get("state"),
+                    len(spans) - len(store.missing_leaf_indexes(file_sha256)),
+                    len(spans),
+                    len(store.missing_leaf_indexes(file_sha256)),
+                    len(store.unverified_leaf_indexes(file_sha256)),
+                    file_to_upload,
+                )
+            else:
+                logger.info(
+                    "FBL upload starting fresh identity %s (leaves=%d, "
+                    "size=%d, encrypted=%s, file=%s)",
+                    file_sha256[:12],
+                    len(spans),
+                    file_size,
+                    ciphertext_path is not None,
+                    file_to_upload,
+                )
 
             # Resume validation: a recorded leaf whose CID no longer
             # matches the presented bytes is discarded back to the work
@@ -2514,6 +2869,8 @@ class UploadStep(ConditionalStep):
                            "leaves (precheck)")
                     store.set_state(file_sha256, "parked", error=err,
                                     error_class="local_disk")
+                    if fbl_state is not None:
+                        fbl_state["checkpoint_preserved"] = True
                     raise RuntimeError(err)
 
                 attempts_base = {
@@ -2568,6 +2925,8 @@ class UploadStep(ConditionalStep):
             missing_after = store.missing_leaf_indexes(file_sha256)
             unverified_after = store.unverified_leaf_indexes(file_sha256)
             if missing_after or unverified_after:
+                if fbl_state is not None:
+                    fbl_state["checkpoint_preserved"] = True
                 fatal: Optional[_FblRunAborted] = run_state["fatal"]
                 if fatal is not None:
                     store.set_state(file_sha256, "parked", error=str(fatal),
@@ -2609,6 +2968,8 @@ class UploadStep(ConditionalStep):
                     candidates=candidates, rep_store=rep_store,
                     network_mode=network_mode, run_state=run_state)
             except _FblRunAborted as ab:
+                if fbl_state is not None:
+                    fbl_state["checkpoint_preserved"] = True
                 store.set_state(file_sha256, "parked", error=str(ab),
                                 error_class=ab.error_class)
                 raise RuntimeError(str(ab)) from ab
@@ -2642,6 +3003,13 @@ class UploadStep(ConditionalStep):
         config: Dict[str, Any],
         encryption_metadata: Optional[EncryptionMetadata],
         on_progress: Callable[[str, int, int, int], Awaitable[None]],
+        *,
+        video_id: Optional[int] = None,
+        original_hash: Optional[str] = None,
+        metadata_path: Optional[str] = None,
+        data_to_encrypt_hash: Optional[str] = None,
+        expected_fbl_sha256: Optional[str] = None,
+        fbl_state: Optional[Dict[str, Any]] = None,
     ) -> Dict[str, Any]:
         """Upload content to Filecoin via Synapse SDK.
         
@@ -2805,7 +3173,13 @@ class UploadStep(ConditionalStep):
                     config=config, reputation_store=store,
                     candidates=candidates, pinned_ids=pinned_ids,
                     exclude_ids=exclude_ids, target_copies=target_copies,
-                    video_path=video_path, job_id=self._job_id)
+                    video_path=video_path, video_id=video_id, job_id=self._job_id,
+                    encryption_metadata=encryption_metadata,
+                    original_hash=original_hash,
+                    metadata_path=metadata_path,
+                    data_to_encrypt_hash=data_to_encrypt_hash,
+                    expected_fbl_sha256=expected_fbl_sha256,
+                    fbl_state=fbl_state)
             except Exception as e:
                 # No blanket _record_failed_providers here (plan §4):
                 # provider outcomes are recorded inside the leaf loop,
@@ -3228,6 +3602,17 @@ class UploadStep(ConditionalStep):
         # in-run: the retrievability sink owns its retries now.
         if isinstance(error, _RetrievabilityNotConfirmed):
             return ErrorCategory.PERMANENT
+
+        # Permanent FBL aborts (e.g. abandoned mismatched checkpoint) must
+        # not be retried inside UploadStep.process(). Walk __cause__ since
+        # _upload_to_filecoin wraps FBL errors in RuntimeError.
+        cur: Optional[BaseException] = error
+        seen_ids: set[int] = set()
+        while cur is not None and id(cur) not in seen_ids:
+            seen_ids.add(id(cur))
+            if isinstance(cur, _FblRunAborted) and cur.error_class == "permanent":
+                return ErrorCategory.PERMANENT
+            cur = getattr(cur, "__cause__", None)
 
         # CRITICAL: Insufficient balance errors are PERMANENT - don't retry
         # These require user action (funding wallet) and retrying wastes time
