@@ -226,24 +226,54 @@ class PipelineManager:
                 descriptors = []
             requeued: list[dict[str, Any]] = []
             for desc in descriptors or []:
-                path = desc.get("source_path") if isinstance(desc, dict) else None
+                if not isinstance(desc, dict):
+                    continue
+                # Completed (root_cid finalized) and abandoned checkpoints are
+                # terminal and must never be requeued (top-up only for completed).
+                state = desc.get("state")
+                if state in ("completed", "abandoned"):
+                    logger.debug(
+                        "FBL requeue skipped terminal checkpoint: file=%s state=%s",
+                        str(desc.get("file_sha256", "?"))[:12], state)
+                    continue
+                path = desc.get("source_path")
                 if not path or path == exclude_source_path:
                     continue
-                if not os.path.exists(path) and not os.path.exists(
-                        f"{path}.encrypted"):
+                ciphertext_path = desc.get("ciphertext_path")
+                has_ciphertext = bool(
+                    ciphertext_path and os.path.exists(ciphertext_path)
+                )
+                has_default_encrypted = os.path.exists(f"{path}.encrypted")
+                if (
+                    not os.path.exists(path)
+                    and not has_ciphertext
+                    and not has_default_encrypted
+                ):
                     logger.warning(
                         "FBL requeue skipped, source gone: %s", path)
                     continue
+                requeue_options: dict[str, Any] = {
+                    **(base_options or {}),
+                    "_fbl_requeue": True,
+                    "_sink_requeue": True,
+                    "_fbl_resume": dict(desc),
+                }
+                if desc.get("encrypted") is True or has_ciphertext:
+                    requeue_options.setdefault("encrypt", True)
+                elif desc.get("encrypted") is False:
+                    requeue_options["encrypt"] = False
                 logger.info(
-                    "FBL requeue: file=%s path=%s state=%s",
+                    "FBL requeue (resuming checkpoint): file=%s path=%s "
+                    "ciphertext=%s state=%s",
                     str(desc.get("file_sha256", "?"))[:12], path,
-                    desc.get("state"))
-                await self.process(PipelineContext(
+                    ciphertext_path or "(unencrypted)", state)
+                requeue_ctx = PipelineContext(
                     source_path=Path(path),
-                    options={**(base_options or {}),
-                             "_fbl_requeue": True,
-                             "_sink_requeue": True},
-                ))
+                    options=requeue_options,
+                )
+                if desc.get("video_id") is not None:
+                    requeue_ctx.video_id = desc["video_id"]
+                await self.process(requeue_ctx)
                 requeued.append(desc)
             return requeued
 

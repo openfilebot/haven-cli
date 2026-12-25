@@ -7,16 +7,22 @@ The step is conditional and can be skipped via the encrypt option.
 from __future__ import annotations
 
 import asyncio
+import base64
 import errno
 import hashlib
 from concurrent.futures import Future
 import logging
 import os
+from pathlib import Path
 import time
 from datetime import datetime, timezone
 from typing import Any, Callable, Dict, List, Optional
 
-from haven_cli.crypto.gate_metadata import merge_encrypt_result_gate
+from haven_cli.crypto.gate_metadata import (
+    is_gate_metadata_any,
+    merge_encrypt_result_gate,
+    parse_gate_metadata,
+)
 from haven_cli.crypto.haven_aol_local import (
     derivation_threshold_from_access_condition,
 )
@@ -379,6 +385,20 @@ class EncryptStep(ConditionalStep):
         self._start_time = time.time()
         self._reset_progress_tracking()
 
+        # FBL resume (Option 1 + Option 3 guardrail): if an active FBL
+        # checkpoint exists for this source, reuse its existing .encrypted
+        # ciphertext without re-encrypting (FEE is randomized, so
+        # re-encrypting would change file_sha256 and strand committed
+        # leaves). If the recorded ciphertext is missing or mismatched,
+        # abandon the orphaned checkpoint instead of leaving a zombie row.
+        resume_desc = self._resolve_fbl_resume_descriptor(context, video_path)
+        if resume_desc is not None:
+            resumed_result = await self._try_resume_fbl_encryption(
+                context, video_path, resume_desc
+            )
+            if resumed_result is not None:
+                return resumed_result
+
         file_size = self._resolve_source_file_size(context, video_path)
         self._progress_file_size = file_size
 
@@ -438,6 +458,14 @@ class EncryptStep(ConditionalStep):
             # Store original hash for encryption_metadata
             if encryption_result.get("original_hash"):
                 context.set_step_data("encrypt", "original_hash", encryption_result.get("original_hash"))
+
+            # Store derivation/encrypt hash so FBL checkpoints can restore it on resume
+            if encryption_result.get("data_to_encrypt_hash"):
+                context.set_step_data(
+                    "encrypt",
+                    "data_to_encrypt_hash",
+                    encryption_result.get("data_to_encrypt_hash"),
+                )
 
             # Save encryption metadata to database
             if context.video_id:
@@ -536,12 +564,342 @@ class EncryptStep(ConditionalStep):
         self._last_speed_at = 0.0
         self._last_progress_phase = ""
 
+    def _resolve_fbl_progress_db_path(
+        self,
+        context: PipelineContext,
+        resume_desc: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Path]:
+        """Resolve the FBL progress SQLite path when explicitly configured."""
+        if isinstance(resume_desc, dict) and resume_desc.get("fbl_progress_db_path"):
+            return Path(str(resume_desc["fbl_progress_db_path"]))
+        raw = (
+            context.options.get("fbl_progress_db_path")
+            or self._config.get("fbl_progress_db_path")
+        )
+        if not raw:
+            nested = self._config.get("pipeline")
+            if isinstance(nested, dict):
+                raw = nested.get("fbl_progress_db_path")
+            elif nested is not None:
+                raw = getattr(nested, "fbl_progress_db_path", None)
+        if raw:
+            return Path(str(raw))
+        data_dir = context.options.get("data_dir") or self._config.get("data_dir")
+        if data_dir:
+            return Path(str(data_dir)) / "fbl_progress.db"
+        return None
+
+    def _resolve_fbl_resume_descriptor(
+        self,
+        context: PipelineContext,
+        video_path: str,
+    ) -> Optional[Dict[str, Any]]:
+        """Locate an active FBL checkpoint descriptor for this encrypt run.
+
+        Checks the explicit ``_fbl_resume`` descriptor attached by
+        ``PipelineManager.drain_fbl_and_requeue`` first; if absent, checks an
+        existing ``fbl_progress.db`` (only when configured and already present
+        on disk) so direct retries of an interrupted encrypted FBL upload also
+        reuse the existing ciphertext instead of re-encrypting.
+        """
+        explicit = context.options.get("_fbl_resume")
+        if isinstance(explicit, dict) and explicit.get("file_sha256"):
+            # Explicit unencrypted resume descriptor should not be treated as
+            # encrypted ciphertext resume.
+            if explicit.get("encrypted") is False and not explicit.get("ciphertext_path"):
+                return None
+            return explicit
+
+        db_path = self._resolve_fbl_progress_db_path(context)
+        if db_path is None or not db_path.is_file():
+            return None
+
+        from haven_cli.services.fbl_progress import FblProgressStore
+
+        store = FblProgressStore(db_path)
+        try:
+            candidates = store.find_resumable_by_source_path(video_path)
+            for rec in candidates:
+                # Only treat as an encrypted checkpoint if ciphertext_path or
+                # encryption_metadata_json was recorded, or a sibling .encrypted
+                # file exists on disk.
+                if (
+                    rec.get("ciphertext_path")
+                    or rec.get("encryption_metadata_json")
+                    or os.path.isfile(f"{video_path}.encrypted")
+                ):
+                    desc = dict(rec)
+                    desc["fbl_progress_db_path"] = str(db_path)
+                    desc["encrypted"] = True
+                    return desc
+        finally:
+            store.close()
+        return None
+
+    def _abandon_fbl_checkpoint(
+        self,
+        context: PipelineContext,
+        resume_desc: Dict[str, Any],
+        *,
+        reason: str,
+        error_class: str,
+    ) -> None:
+        """Mark an orphaned FBL checkpoint abandoned in FblProgressStore."""
+        expected_sha = str(resume_desc.get("file_sha256") or "").strip()
+        if not expected_sha:
+            return
+        db_path = self._resolve_fbl_progress_db_path(context, resume_desc)
+        if db_path is None or not db_path.is_file():
+            return
+        from haven_cli.services.fbl_progress import FblProgressStore
+
+        store = FblProgressStore(db_path)
+        try:
+            store.abandon_upload(
+                expected_sha, reason=reason, error_class=error_class
+            )
+        finally:
+            store.close()
+
+    @staticmethod
+    def _extract_iv_from_fee_file(ciphertext_path: str) -> str:
+        """Best-effort extraction of base64 STREAM base nonce from FEE header."""
+        try:
+            from haven_cli.crypto.fee import parse_envelope
+
+            with open(ciphertext_path, "rb") as fh:
+                prefix = fh.read(65536)
+            env = parse_envelope(prefix)
+            return base64.b64encode(env.base_nonce).decode("ascii")
+        except Exception:
+            return ""
+
+    @staticmethod
+    def _restore_encryption_metadata_from_db(
+        video_id: Optional[int],
+        video_path: str,
+    ) -> tuple[Optional[Dict[str, Any]], Optional[str]]:
+        """Fallback lookup of (gate_dict, original_hash) from the videos table."""
+        try:
+            from haven_cli.database.connection import get_db_session
+            from haven_cli.database.repositories import VideoRepository
+
+            with get_db_session() as session:
+                repo = VideoRepository(session)
+                video = (
+                    repo.get_by_id(video_id)
+                    if video_id is not None
+                    else None
+                )
+                if video is None and video_path:
+                    video = repo.get_by_source_path(video_path)
+                if video is None:
+                    return None, None
+                gate = (
+                    parse_gate_metadata(video.encryption_metadata)
+                    if video.encryption_metadata
+                    else None
+                )
+                return gate, video.original_hash
+        except Exception as exc:
+            logger.debug(
+                "Could not load fallback encryption metadata from DB for %s: %s",
+                video_path,
+                exc,
+            )
+            return None, None
+
+    async def _try_resume_fbl_encryption(
+        self,
+        context: PipelineContext,
+        video_path: str,
+        resume_desc: Dict[str, Any],
+    ) -> Optional[StepResult]:
+        """Reuse an existing .encrypted file for an FBL checkpoint resume.
+
+        Returns:
+            - ``StepResult.ok(...)`` when the existing ciphertext matches
+              ``file_sha256`` and all downstream encryption metadata is
+              restored without re-encrypting.
+            - ``StepResult.fail(...)`` when this is an ``_fbl_requeue`` run
+              and the checkpoint had to be abandoned (missing/mismatched
+              ciphertext or unrecoverable gate metadata).
+            - ``None`` when a direct (non-requeue) submission abandoned an
+              orphaned checkpoint and should proceed with a fresh encryption.
+        """
+        expected_sha = str(resume_desc.get("file_sha256") or "").strip()
+        ciphertext_path = str(
+            resume_desc.get("ciphertext_path") or f"{video_path}.encrypted"
+        )
+        is_requeue = bool(context.options.get("_fbl_requeue"))
+
+        def _handle_abandon(reason: str, error_class: str) -> Optional[StepResult]:
+            logger.warning(
+                "Abandoning orphaned FBL checkpoint %s (source=%s): %s",
+                expected_sha[:12] or "?",
+                video_path,
+                reason,
+            )
+            self._abandon_fbl_checkpoint(
+                context, resume_desc, reason=reason, error_class=error_class
+            )
+            if is_requeue:
+                return StepResult.fail(
+                    self.name,
+                    StepError.permanent(
+                        code="FBL_CHECKPOINT_ABANDONED",
+                        message=reason,
+                        file_sha256=expected_sha,
+                        ciphertext_path=ciphertext_path,
+                    ),
+                )
+            return None
+
+        if not os.path.isfile(ciphertext_path):
+            return _handle_abandon(
+                f"Recorded ciphertext file is missing on disk: {ciphertext_path}",
+                "ciphertext_missing",
+            )
+
+        try:
+            actual_sha = await asyncio.to_thread(
+                hash_file_sha256_with_progress, ciphertext_path
+            )
+        except FileNotFoundError:
+            return _handle_abandon(
+                f"Recorded ciphertext file is missing on disk: {ciphertext_path}",
+                "ciphertext_missing",
+            )
+        if expected_sha and actual_sha != expected_sha:
+            return _handle_abandon(
+                f"Ciphertext SHA-256 mismatch for {ciphertext_path}: "
+                f"expected {expected_sha}, got {actual_sha}",
+                "ciphertext_mismatch",
+            )
+
+        # Restore canonical gate metadata (checkpoint first, then videos DB).
+        gate: Optional[Dict[str, Any]] = None
+        raw_gate = resume_desc.get("encryption_metadata_json")
+        if raw_gate:
+            gate = parse_gate_metadata(raw_gate)
+
+        db_gate: Optional[Dict[str, Any]] = None
+        db_original_hash: Optional[str] = None
+        if gate is None or not resume_desc.get("original_hash"):
+            db_gate, db_original_hash = self._restore_encryption_metadata_from_db(
+                context.video_id or resume_desc.get("video_id"),
+                video_path,
+            )
+            if gate is None:
+                gate = db_gate
+
+        if not is_gate_metadata_any(gate):
+            return _handle_abandon(
+                f"Cannot resume FBL checkpoint {expected_sha[:12]}: "
+                "valid encryption gate metadata not found in fbl_progress or videos DB",
+                "missing_encryption_metadata",
+            )
+        assert gate is not None
+
+        iv = str(resume_desc.get("encryption_iv") or "").strip()
+        if not iv:
+            iv = await asyncio.to_thread(
+                self._extract_iv_from_fee_file, ciphertext_path
+            )
+
+        # Restore plaintext SHA-256 (`pt_hash` for Arkiv sync).
+        original_hash = (
+            resume_desc.get("original_hash")
+            or context.get_step_data("encrypt", "original_hash")
+            or context.original_hash
+            or context.get_step_data("ingest", "original_hash")
+            or db_original_hash
+        )
+        if not original_hash and os.path.isfile(video_path):
+            original_hash = await asyncio.to_thread(
+                hash_file_sha256_with_progress, video_path
+            )
+        if not original_hash:
+            gate_cid = str(gate.get("cid") or "")
+            if gate_cid.startswith("sha256:") and len(gate_cid) > 7:
+                original_hash = gate_cid[7:]
+
+        metadata_path = str(resume_desc.get("metadata_path") or "")
+        data_to_encrypt_hash = str(resume_desc.get("data_to_encrypt_hash") or "")
+
+        encryption_metadata = EncryptionMetadata(
+            gate=gate,
+            ciphertext=ciphertext_path,
+            iv=iv,
+        )
+        context.encryption_metadata = encryption_metadata
+        context.encrypted_video_path = ciphertext_path
+        if metadata_path:
+            context.set_step_data("encrypt", "metadata_path", metadata_path)
+        if original_hash:
+            context.set_step_data("encrypt", "original_hash", original_hash)
+            if not context.original_hash:
+                context.original_hash = original_hash
+        if data_to_encrypt_hash:
+            context.set_step_data(
+                "encrypt", "data_to_encrypt_hash", data_to_encrypt_hash
+            )
+        context.set_step_data("encrypt", "resumed", True)
+        context.set_step_data("encrypt", "resumed_file_sha256", actual_sha)
+
+        if context.video_id:
+            await self._save_encryption_metadata(
+                context.video_id, encryption_metadata
+            )
+            file_size = self._resolve_source_file_size(context, video_path)
+            if file_size <= 0 and os.path.isfile(ciphertext_path):
+                file_size = os.path.getsize(ciphertext_path)
+            self._job_id = await self._create_encryption_job(
+                context.video_id, file_size
+            )
+            if self._job_id:
+                await self._complete_encryption_job(
+                    self._job_id, data_to_encrypt_hash
+                )
+                await self._update_pipeline_snapshot(
+                    context.video_id, "encrypt", 100, status="completed"
+                )
+
+        await self._emit_event(EventType.ENCRYPT_COMPLETE, context, {
+            "video_path": video_path,
+            "video_id": context.video_id,
+            "job_id": self._job_id,
+            "encrypted_path": ciphertext_path,
+            "data_to_encrypt_hash": data_to_encrypt_hash,
+            "chain": gate.get("chain", ""),
+            "resumed": True,
+        })
+
+        logger.info(
+            "FBL resume: reusing existing ciphertext without re-encrypting "
+            "video_id=%s path=%s ciphertext=%s file_sha256=%s",
+            context.video_id,
+            video_path,
+            ciphertext_path,
+            actual_sha[:12],
+        )
+
+        return StepResult.ok(
+            self.name,
+            ciphertext_hash=data_to_encrypt_hash,
+            chain=gate.get("chain", ""),
+            encrypted_path=ciphertext_path,
+            resumed=True,
+        )
+
     @staticmethod
     def _resolve_source_file_size(context: PipelineContext, video_path: str) -> int:
         """Resolve source byte count for progress (metadata, then stat)."""
         if context.video_metadata and context.video_metadata.file_size:
             return int(context.video_metadata.file_size)
-        return os.path.getsize(video_path)
+        if os.path.exists(video_path):
+            return os.path.getsize(video_path)
+        return 0
 
     async def _report_encrypt_progress(
         self,

@@ -36,10 +36,11 @@ logger = logging.getLogger(__name__)
 MAX_CHECKPOINT_AGE_SECONDS = 30 * 24 * 60 * 60
 
 UPLOAD_STATES = ("in_progress", "leaves_complete", "manifest_uploaded",
-                 "completed", "parked")
+                 "completed", "parked", "abandoned")
 LEAF_STATES = ("pending", "committed", "verified", "pending_verification",
                "parked")
 # States the drain requeues through the ordinary pipeline path.
+# Terminal states ("completed", "abandoned") are intentionally excluded.
 RESUMABLE_STATES = ("parked", "in_progress", "leaves_complete",
                     "manifest_uploaded")
 
@@ -62,7 +63,13 @@ CREATE TABLE IF NOT EXISTS fbl_uploads (
     created_at REAL NOT NULL,
     updated_at REAL NOT NULL,
     completed_at REAL NULL,
-    schema_version INTEGER NOT NULL DEFAULT 1
+    ciphertext_path TEXT NULL,
+    encryption_metadata_json TEXT NULL,
+    encryption_iv TEXT NULL,
+    original_hash TEXT NULL,
+    metadata_path TEXT NULL,
+    data_to_encrypt_hash TEXT NULL,
+    schema_version INTEGER NOT NULL DEFAULT 2
 );
 CREATE TABLE IF NOT EXISTS fbl_leaves (
     file_sha256 TEXT NOT NULL,
@@ -103,6 +110,16 @@ _UPLOAD_COLS = (
     "video_id", "job_id", "state", "root_cid", "manifest_piece_cid",
     "manifest_provider_id", "manifest_data_set_id", "last_error",
     "last_error_class", "created_at", "updated_at", "completed_at",
+    "ciphertext_path", "encryption_metadata_json", "encryption_iv",
+    "original_hash", "metadata_path", "data_to_encrypt_hash",
+)
+_UPLOAD_MIGRATION_COLUMNS = (
+    ("ciphertext_path", "TEXT NULL"),
+    ("encryption_metadata_json", "TEXT NULL"),
+    ("encryption_iv", "TEXT NULL"),
+    ("original_hash", "TEXT NULL"),
+    ("metadata_path", "TEXT NULL"),
+    ("data_to_encrypt_hash", "TEXT NULL"),
 )
 _LEAF_COLS = (
     "file_sha256", "leaf_index", "leaf_offset", "leaf_length", "leaf_cid",
@@ -149,6 +166,7 @@ class FblProgressStore:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA busy_timeout=5000")
             self._conn.executescript(_SCHEMA)
+            self._migrate_schema()
             self._conn.commit()
             self._enabled = True
             self._load()
@@ -189,6 +207,24 @@ class FblProgressStore:
         except Exception as exc:
             self._disable("write", exc)
 
+    def _migrate_schema(self) -> None:
+        """Add columns introduced after schema_version 1 to existing DBs."""
+        if self._conn is None:
+            return
+        existing_cols = {
+            row[1]
+            for row in self._conn.execute("PRAGMA table_info(fbl_uploads)")
+        }
+        migrated = False
+        for col_name, col_def in _UPLOAD_MIGRATION_COLUMNS:
+            if col_name not in existing_cols:
+                self._conn.execute(
+                    f"ALTER TABLE fbl_uploads ADD COLUMN {col_name} {col_def}"
+                )
+                migrated = True
+        if migrated:
+            self._conn.execute("UPDATE fbl_uploads SET schema_version = 2")
+
     def _load(self) -> None:
         if self._conn is None:
             return
@@ -223,6 +259,12 @@ class FblProgressStore:
         self, *, file_sha256: str, file_size: int, leaf_size: int,
         leaf_count: int, source_path: str | None = None,
         video_id: int | None = None, job_id: int | None = None,
+        ciphertext_path: str | None = None,
+        encryption_metadata_json: str | None = None,
+        encryption_iv: str | None = None,
+        original_hash: str | None = None,
+        metadata_path: str | None = None,
+        data_to_encrypt_hash: str | None = None,
     ) -> dict[str, Any]:
         """Load the checkpoint for *file_sha256* or create a fresh one.
 
@@ -234,6 +276,9 @@ class FblProgressStore:
         now = time.time()
         with self._lock:
             existing = self._uploads.get(file_sha256)
+            if existing is not None and existing.get("state") == "abandoned":
+                self._delete_upload_locked(file_sha256)
+                existing = None
             if existing is not None and (
                     int(existing["file_size"]) != int(file_size)
                     or int(existing["leaf_size"]) != int(leaf_size)
@@ -266,6 +311,12 @@ class FblProgressStore:
                     "created_at": now,
                     "updated_at": now,
                     "completed_at": None,
+                    "ciphertext_path": ciphertext_path,
+                    "encryption_metadata_json": encryption_metadata_json,
+                    "encryption_iv": encryption_iv,
+                    "original_hash": original_hash,
+                    "metadata_path": metadata_path,
+                    "data_to_encrypt_hash": data_to_encrypt_hash,
                 }
                 self._uploads[file_sha256] = rec
                 cols = _UPLOAD_COLS
@@ -274,11 +325,20 @@ class FblProgressStore:
                     f"VALUES ({','.join('?' * len(cols))})",
                     tuple(rec[c] for c in cols)))
                 return dict(rec)
-            # Refresh provenance opportunistically; a finished upload
-            # re-presented (e.g. drain top-up) keeps its state.
+            # Refresh provenance and encryption metadata opportunistically;
+            # a finished upload re-presented (e.g. drain top-up) keeps its state.
             changed = False
-            for key, value in (("source_path", source_path),
-                               ("video_id", video_id), ("job_id", job_id)):
+            for key, value in (
+                ("source_path", source_path),
+                ("video_id", video_id),
+                ("job_id", job_id),
+                ("ciphertext_path", ciphertext_path),
+                ("encryption_metadata_json", encryption_metadata_json),
+                ("encryption_iv", encryption_iv),
+                ("original_hash", original_hash),
+                ("metadata_path", metadata_path),
+                ("data_to_encrypt_hash", data_to_encrypt_hash),
+            ):
                 if value is not None and existing.get(key) != value:
                     existing[key] = value
                     changed = True
@@ -290,10 +350,17 @@ class FblProgressStore:
                 rec_copy = dict(existing)
                 self._persist(lambda c: c.execute(
                     "UPDATE fbl_uploads SET source_path=?, video_id=?, "
-                    "job_id=?, state=?, updated_at=? WHERE file_sha256=?",
+                    "job_id=?, state=?, updated_at=?, ciphertext_path=?, "
+                    "encryption_metadata_json=?, encryption_iv=?, "
+                    "original_hash=?, metadata_path=?, data_to_encrypt_hash=? "
+                    "WHERE file_sha256=?",
                     (rec_copy["source_path"], rec_copy["video_id"],
                      rec_copy["job_id"], rec_copy["state"],
-                     rec_copy["updated_at"], file_sha256)))
+                     rec_copy["updated_at"], rec_copy["ciphertext_path"],
+                     rec_copy["encryption_metadata_json"],
+                     rec_copy["encryption_iv"], rec_copy["original_hash"],
+                     rec_copy["metadata_path"],
+                     rec_copy["data_to_encrypt_hash"], file_sha256)))
             return dict(existing)
 
     def get_upload(self, file_sha256: str) -> dict[str, Any] | None:
@@ -366,6 +433,64 @@ class FblProgressStore:
                 "manifest_provider_id=NULL, manifest_data_set_id=NULL, "
                 "state=?, updated_at=? WHERE file_sha256=?",
                 (snap["state"], snap["updated_at"], file_sha256)))
+
+    def abandon_upload(
+        self,
+        file_sha256: str,
+        *,
+        reason: str,
+        error_class: str = "ciphertext_mismatch",
+    ) -> bool:
+        """Mark a non-completed checkpoint as terminally abandoned.
+
+        Used when the recorded ciphertext is missing or its SHA-256 no
+        longer matches the checkpoint, so the row does not linger as a
+        zombie ``in_progress``/``parked`` entry. Never abandons an
+        already-``completed`` upload. Returns True if the checkpoint
+        transitioned to ``abandoned``.
+        """
+        with self._lock:
+            rec = self._uploads.get(file_sha256)
+            if rec is None:
+                return False
+            if rec["state"] in ("completed", "abandoned"):
+                return False
+            now = time.time()
+            rec["state"] = "abandoned"
+            rec["last_error"] = str(reason)
+            rec["last_error_class"] = error_class
+            rec["updated_at"] = now
+            snap = dict(rec)
+            self._persist(lambda c: c.execute(
+                "UPDATE fbl_uploads SET state=?, last_error=?, "
+                "last_error_class=?, updated_at=? WHERE file_sha256=?",
+                (snap["state"], snap["last_error"], snap["last_error_class"],
+                 snap["updated_at"], file_sha256)))
+            return True
+
+    def all_uploads(self) -> list[dict[str, Any]]:
+        """Every upload row in the store (all states)."""
+        with self._lock:
+            return [dict(r) for r in self._uploads.values()]
+
+    def find_resumable_by_source_path(
+        self, source_path: str
+    ) -> list[dict[str, Any]]:
+        """Resumable checkpoints recorded for *source_path*, newest first."""
+        if not source_path:
+            return []
+        with self._lock:
+            rows = [
+                dict(r)
+                for r in self._uploads.values()
+                if r["state"] in RESUMABLE_STATES
+                and r.get("source_path") == source_path
+            ]
+            rows.sort(
+                key=lambda r: float(r.get("updated_at") or 0.0),
+                reverse=True,
+            )
+            return rows
 
     def resumable_uploads(self) -> list[dict[str, Any]]:
         """Every parked/in-progress upload (the drain's requeue set)."""
