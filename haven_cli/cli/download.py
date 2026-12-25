@@ -116,12 +116,14 @@ def _fbl_manifest_piece_from_payload(payload: dict) -> Optional[str]:
     """Manifest piece for an FBL root, from an Arkiv payload.
 
     The payload carries no FBL fields (ARKIV_FORMAT 2.0.0 is unchanged):
-    for gated records the existing ``piece`` locator already points at
-    the manifest piece. Clear records carry only ``fcid``, so an
-    Arkiv-only clear FBL root has no manifest locator — it resolves
-    through the local DB instead. Whether the piece really is a
-    manifest is proven by its index block after fetching, never assumed
-    from the payload.
+    for ``filecoin_layout=fbl-v1`` gated records the existing ``piece``
+    locator addresses the manifest piece and gated entities carry no
+    root — the FBL root is the manifest CAR's header root, and readers
+    must read it from the manifest CAR header. Clear records carry only
+    ``fcid``, so an Arkiv-only clear FBL root has no manifest locator —
+    it resolves through the local DB instead. Whether the piece really
+    is a manifest is proven by its index block after fetching, never
+    assumed from the payload.
     """
     if not isinstance(payload, dict):
         return None

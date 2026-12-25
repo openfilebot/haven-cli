@@ -8,12 +8,15 @@ This module is everything haven-cli-specific around it:
 * The per-piece size gate (delegates to ``upload_limits`` so Python and
   the JS wrapper keep one source of truth for the cap).
 * The manifest CAR: the FBL blocks (root + intermediates) packed into
-  one CARv1 whose root is the FBL root CID, uploaded as one piece. The
-  leaf->piece index rides in the manifest as one extra block, so the
-  Arkiv record needs no FBL fields at all: the gated ``piece`` already
-  locates the manifest piece, the clear ``fcid`` is the root, and the
-  index bytes live on Filecoin (stored, replicated) instead of on-chain
-  where every byte is paid for per record.
+  one CARv1 whose header root is the FBL root CID, uploaded as one
+  piece. The leaf->piece index rides in the manifest as one extra block,
+  so the Arkiv record (ARKIV_FORMAT 2.0.0) needs no FBL fields at all:
+  for ``filecoin_layout=fbl-v1`` gated records, ``piece`` addresses the
+  manifest piece and gated entities carry no root (readers must read
+  the FBL root from the manifest CAR's header), while for clear records
+  ``fcid`` is the FBL root. The index bytes live on Filecoin (stored,
+  replicated) instead of on-chain where every byte is paid for per
+  record.
 * ``FblPieceSource``: a FEE ``RangeSource`` whose ``fetch_block`` serves
   manifest blocks from memory and leaf blocks by downloading the leaf's
   piece (whole-leaf fetch is the contract; sub-leaf ranges are never

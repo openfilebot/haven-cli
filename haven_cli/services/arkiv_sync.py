@@ -602,6 +602,13 @@ def _build_payload(context: PipelineContext) -> dict[str, Any]:
     One locator per record class: encrypted records carry ``piece``,
     clear records carry ``fcid`` — never both.
 
+    FBL multi-piece contract (``filecoin_layout=fbl-v1``):
+    ARKIV_FORMAT 2.0.0 adds no FBL payload keys. For gated records,
+    ``piece`` addresses the manifest piece and the gated Arkiv entity
+    carries no FBL root; the FBL root is the manifest CAR's header root,
+    and readers must read it from the manifest CAR header. For clear
+    records, ``fcid`` is the FBL root.
+
     Args:
         context: Pipeline context with video metadata
 
@@ -652,14 +659,14 @@ def _build_payload(context: PipelineContext) -> dict[str, Any]:
             if video_metadata and video_metadata.file_size:
                 payload["size"] = video_metadata.file_size
 
-    # FBL multi-piece layout adds no payload keys (ARKIV_FORMAT 2.0.0
-    # stays untouched): for gated records the ``piece`` locator above
-    # already points at the manifest piece, for clear records ``fcid``
-    # is the FBL root, and the ordered leaf->piece index rides inside
-    # the manifest CAR on Filecoin — readers rebuild it from the root +
-    # manifest (see haven_cli.services.fbl.leaf_pieces_from_manifest).
-    # Putting the index here would cost ~240 bytes per leaf on-chain,
-    # forever, per record.
+    # FBL multi-piece layout (``filecoin_layout=fbl-v1``) adds no payload
+    # keys (ARKIV_FORMAT 2.0.0 stays untouched): for gated records ``piece``
+    # addresses the manifest piece and gated entities carry no root — the
+    # FBL root is the manifest CAR's header root; readers must read it there
+    # before rebuilding the ordered leaf->piece index from the manifest
+    # (see haven_cli.services.fbl.leaf_pieces_from_manifest). For clear
+    # records ``fcid`` is the FBL root. Putting the index here would cost
+    # ~240 bytes per leaf on-chain, forever, per record.
 
     # VLM analysis reference (primary VLM archival method).
     if context.upload_result and context.upload_result.vlm_json_cid:
