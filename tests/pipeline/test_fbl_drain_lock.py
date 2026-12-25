@@ -507,6 +507,90 @@ def test_cross_loop_lock_closed_waiter_loop_does_not_leak_lock() -> None:
     asyncio.run(_run())
 
 
+def test_cross_loop_lock_release_vs_cancel_and_loop_close_no_double_release() -> None:
+    """If a handed-off waiter is cancelled (setting released=True and calling
+    release()) and its loop closes before the original release() checks the
+    loop, the original release() must NOT double-release."""
+
+    class _ClosingLoop:
+        """Loop double whose is_closed() simulates concurrent cancel+release."""
+
+        def __init__(
+            self,
+            target: _CrossLoopAsyncSemaphore,
+            waiter_ref: list[_Waiter],
+            *,
+            reacquire: bool = False,
+        ) -> None:
+            self._target = target
+            self._waiter_ref = waiter_ref
+            self._reacquire = reacquire
+
+        def is_closed(self) -> bool:
+            waiter = self._waiter_ref[0]
+            assert waiter.handed_off is True
+            with self._target._mu:
+                assert waiter.released is False
+                waiter.released = True
+            self._target.release()
+            if self._reacquire:
+                with self._target._mu:
+                    assert self._target._value == 1
+                    self._target._value = 0
+            return True
+
+    async def _run() -> None:
+        # 1. Strict mutex (unlocked after cancel): must not raise spurious
+        #    "Lock is not acquired." and must leave _value == 1.
+        lock = _CrossLoopAsyncLock()
+        await lock.acquire()
+        waiter_ref: list[_Waiter] = []
+        fake_loop: Any = _ClosingLoop(lock, waiter_ref)
+        waiter = _Waiter(fake_loop, asyncio.get_running_loop().create_future())
+        waiter_ref.append(waiter)
+        with lock._mu:
+            lock._waiters.append(waiter)
+
+        lock.release()
+        assert not lock.locked()
+        assert lock._value == 1
+
+        # 2. Strict mutex (immediately re-acquired by another holder): must
+        #    not break mutual exclusion by unlocking the new holder.
+        lock2 = _CrossLoopAsyncLock()
+        await lock2.acquire()
+        waiter_ref2: list[_Waiter] = []
+        fake_loop2: Any = _ClosingLoop(lock2, waiter_ref2, reacquire=True)
+        waiter2 = _Waiter(fake_loop2, asyncio.get_running_loop().create_future())
+        waiter_ref2.append(waiter2)
+        with lock2._mu:
+            lock2._waiters.append(waiter2)
+
+        lock2.release()
+        assert lock2.locked()
+        assert lock2._value == 0
+        lock2.release()
+        assert not lock2.locked()
+
+        # 3. Semaphore: _value must stay 1 (must not inflate to 2).
+        sem = _CrossLoopAsyncSemaphore(1)
+        await sem.acquire()
+        sem_waiter_ref: list[_Waiter] = []
+        sem_fake_loop: Any = _ClosingLoop(sem, sem_waiter_ref)
+        sem_waiter = _Waiter(
+            sem_fake_loop, asyncio.get_running_loop().create_future()
+        )
+        sem_waiter_ref.append(sem_waiter)
+        with sem._mu:
+            sem._waiters.append(sem_waiter)
+
+        sem.release()
+        assert not sem.locked()
+        assert sem._value == 1
+
+    asyncio.run(_run())
+
+
 def test_cross_loop_lock_and_semaphore_contracts() -> None:
     """Strict mutex rejects double-release; semaphore rejects negative init."""
     lock = _CrossLoopAsyncLock()

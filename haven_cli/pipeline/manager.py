@@ -9,6 +9,7 @@ The PipelineManager is responsible for:
 """
 
 import asyncio
+import contextlib
 import logging
 import os
 import threading
@@ -87,10 +88,8 @@ class _CrossLoopAsyncSemaphore:
             with self._mu:
                 if not waiter.handed_off:
                     waiter.cancelled = True
-                    try:
+                    with contextlib.suppress(ValueError):
                         self._waiters.remove(waiter)
-                    except ValueError:
-                        pass
                 elif not waiter.released:
                     waiter.released = True
                     need_release = True
@@ -144,9 +143,12 @@ class _CrossLoopAsyncSemaphore:
                     waiter.loop.call_soon_threadsafe(self._wake, waiter)
                 return
             except RuntimeError:
-                # Waiter's loop closed before we could wake it; reclaim the
-                # permit and wake the next waiter (or restore _value).
+                # Waiter's loop closed before we could wake it. If acquire()'s
+                # cancellation handler already released the permit on its
+                # behalf, do not double-release.
                 with self._mu:
+                    if waiter.released:
+                        return
                     waiter.released = True
                 continue
 
