@@ -9,8 +9,11 @@ The PipelineManager is responsible for:
 """
 
 import asyncio
+import contextlib
 import logging
 import os
+import threading
+from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Type
@@ -21,6 +24,156 @@ from haven_cli.pipeline.context import BatchContext, PipelineContext
 from haven_cli.pipeline.events import Event, EventBus, EventType, get_event_bus
 from haven_cli.pipeline.results import PipelineResult, StepResult, StepStatus
 from haven_cli.pipeline.step import PipelineStep
+
+
+class _Waiter:
+    """One suspended cross-loop waiter for a lock or semaphore."""
+
+    __slots__ = ("loop", "future", "handed_off", "cancelled", "released")
+
+    def __init__(
+        self,
+        loop: asyncio.AbstractEventLoop,
+        future: asyncio.Future[None],
+    ) -> None:
+        self.loop = loop
+        self.future = future
+        self.handed_off = False
+        self.cancelled = False
+        self.released = False
+
+
+class _CrossLoopAsyncSemaphore:
+    """An asyncio-compatible semaphore safe across event loops and threads.
+
+    Unlike ``asyncio.Semaphore`` / ``asyncio.Lock``, which bind lazily to a
+    single event loop and raise ``RuntimeError: ... is bound to a different
+    event loop`` when contended from another loop (e.g., daemon provider-health
+    loop vs APScheduler worker-thread job loops), each waiter here creates its
+    ``Future`` on its own running loop and is woken via
+    ``loop.call_soon_threadsafe``.
+
+    The internal ``threading.Lock`` is only held for O(1) bookkeeping and never
+    across an ``await``, so no event loop thread is ever blocked waiting on
+    another loop's async work.
+    """
+
+    def __init__(self, value: int = 1) -> None:
+        if value < 0:
+            raise ValueError("Semaphore initial value must be >= 0")
+        self._value = value
+        self._mu = threading.Lock()
+        self._waiters: deque[_Waiter] = deque()
+
+    def locked(self) -> bool:
+        """Return True if a permit cannot be acquired immediately."""
+        with self._mu:
+            return self._value == 0
+
+    async def acquire(self) -> bool:
+        """Acquire a permit without binding to a single event loop."""
+        loop = asyncio.get_running_loop()
+        with self._mu:
+            if self._value > 0:
+                self._value -= 1
+                return True
+            waiter = _Waiter(loop, loop.create_future())
+            self._waiters.append(waiter)
+
+        try:
+            await waiter.future
+            return True
+        except BaseException:
+            need_release = False
+            with self._mu:
+                if not waiter.handed_off:
+                    waiter.cancelled = True
+                    with contextlib.suppress(ValueError):
+                        self._waiters.remove(waiter)
+                elif not waiter.released:
+                    waiter.released = True
+                    need_release = True
+            if need_release:
+                self.release()
+            raise
+
+    def _wake(self, waiter: _Waiter) -> None:
+        """Resolve a handed-off waiter on its own event loop."""
+        need_release = False
+        with self._mu:
+            if waiter.released:
+                return
+            if waiter.future.done():
+                # Cancelled before _wake ran; pass the permit onward.
+                waiter.released = True
+                need_release = True
+            else:
+                waiter.future.set_result(None)
+        if need_release:
+            self.release()
+
+    def _check_releasable(self) -> None:
+        """Subclass hook called under ``self._mu`` before releasing."""
+
+    def release(self) -> None:
+        """Release a permit, waking the next live waiter on its own loop."""
+        while True:
+            with self._mu:
+                self._check_releasable()
+                while self._waiters:
+                    waiter = self._waiters.popleft()
+                    if waiter.cancelled:
+                        continue
+                    waiter.handed_off = True
+                    break
+                else:
+                    self._value += 1
+                    return
+
+            try:
+                if waiter.loop.is_closed():
+                    raise RuntimeError("Event loop is closed")
+                try:
+                    running = asyncio.get_running_loop()
+                except RuntimeError:
+                    running = None
+                if waiter.loop is running:
+                    waiter.loop.call_soon(self._wake, waiter)
+                else:
+                    waiter.loop.call_soon_threadsafe(self._wake, waiter)
+                return
+            except RuntimeError:
+                # Waiter's loop closed before we could wake it. If acquire()'s
+                # cancellation handler already released the permit on its
+                # behalf, do not double-release.
+                with self._mu:
+                    if waiter.released:
+                        return
+                    waiter.released = True
+                continue
+
+    async def __aenter__(self) -> None:
+        await self.acquire()
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.release()
+
+    def __repr__(self) -> str:
+        with self._mu:
+            state = "locked" if self._value == 0 else f"unlocked,value:{self._value}"
+            waiters = len(self._waiters)
+        return f"<{type(self).__name__} [{state}, waiters:{waiters}]>"
+
+
+class _CrossLoopAsyncLock(_CrossLoopAsyncSemaphore):
+    """Loop- and thread-safe async mutex (strict 0/1 permit)."""
+
+    def __init__(self) -> None:
+        super().__init__(1)
+
+    def _check_releasable(self) -> None:
+        if self._value > 0:
+            raise RuntimeError("Lock is not acquired.")
 
 
 class PipelineManager:
@@ -71,7 +224,12 @@ class PipelineManager:
         self._max_concurrent = max_concurrent
         self._event_bus = event_bus or get_event_bus()
         self._config = config or {}
-        self._semaphore = asyncio.Semaphore(max_concurrent)
+        # Cross-loop async primitives: daemon provider_health_loop calls
+        # drains on the main event loop while APScheduler job threads run
+        # PipelineManager.process() on worker-thread event loops. Plain
+        # asyncio.Lock / asyncio.Semaphore bind lazily to one loop and
+        # raise "is bound to a different event loop" under contention.
+        self._semaphore = _CrossLoopAsyncSemaphore(max_concurrent)
         self._active_pipelines: Dict[str, PipelineContext] = {}
         # Retrievability sink drain, bound when a step that owns a sink
         # (UploadStep) is registered. Drained at every pipeline kickoff
@@ -79,12 +237,12 @@ class PipelineManager:
         # drain_retrievability_sink_and_requeue() so the two paths
         # cannot race over the (lock-free) sink.
         self._sink_drain: Optional[Any] = None
-        self._sink_drain_lock = asyncio.Lock()
+        self._sink_drain_lock = _CrossLoopAsyncLock()
         # FBL progress drain, bound the same way (UploadStep owns the
         # store). Single-flighted under its own lock; requeued runs
         # carry _fbl_requeue so process() does not drain again.
         self._fbl_drain: Optional[Any] = None
-        self._fbl_drain_lock = asyncio.Lock()
+        self._fbl_drain_lock = _CrossLoopAsyncLock()
     
     @property
     def steps(self) -> List[PipelineStep]:
