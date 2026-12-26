@@ -98,6 +98,9 @@ arkiv_contract = "0x0000000000000000000000000000000000000000"  # Your Arkiv cont
 # WARNING: Only enable this after verifying uploads work correctly
 # Files deleted: original video, encrypted video (if encryption enabled), metadata file
 cleanup_enabled = false
+# Final stage: after sync succeeds, delete downloaded source files
+# (torrent-client content kept at download-complete; Tier-1 dedup inputs exempt)
+source_cleanup_enabled = false
 
 # Speed History Monitoring (optional)
 # When enabled, the daemon samples download/encrypt/upload speeds and

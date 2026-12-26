@@ -70,12 +70,14 @@ class TestPipelineBuilderStepOrder:
     """Scenario 12: Verify step ordering for both pipeline modes."""
 
     def test_step_order_cleanup_before_sync(self):
-        """with_default_steps: ingest, analyze, encrypt, upload, cleanup, sync.
-        with_upload_phase_steps: ingest, analyze, encrypt, upload, cleanup.
+        """with_default_steps: ingest, analyze, encrypt, upload, cleanup, sync,
+        source_cleanup. with_upload_phase_steps keeps cleanup last (source
+        cleanup runs in BatchSyncProcessor after the sync flush).
         """
         default_pipeline = PipelineBuilder().with_default_steps().build()
         assert default_pipeline.step_names == [
-            "ingest", "analyze", "encrypt", "upload", "cleanup", "sync"
+            "ingest", "analyze", "encrypt", "upload", "cleanup", "sync",
+            "source_cleanup",
         ]
 
         upload_pipeline = PipelineBuilder().with_upload_phase_steps().build()

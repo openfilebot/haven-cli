@@ -492,6 +492,7 @@ class JobExecutor:
                 "upload_enabled": get_config_value("upload_enabled", True),
                 "arkiv_sync_enabled": get_config_value("sync_enabled", False) or get_config_value("arkiv_sync_enabled", False),
                 "encrypt_cid_for_arkiv": get_config_value("encrypt_cid_for_arkiv", False),
+                "source_cleanup_enabled": get_config_value("source_cleanup_enabled", False),
                 # Source and job metadata
                 **source.metadata,
                 **job.metadata,

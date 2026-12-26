@@ -129,6 +129,8 @@ class _Outcome:
     """Internal result of one acquisition attempt."""
 
     files: list[Path] | None = None
+    # Original client-side files (pre-import) for final source cleanup.
+    source_paths: list[Path] | None = None
     pending: str = ""
     error: str = ""
     permanent: bool = False
@@ -583,6 +585,10 @@ class ProwlarrPlugin(ArchiverPlugin):
             output_path=str(files[0]),
             file_size=sum(p.stat().st_size for p in files if p.exists()),
             metadata={
+                "pipeline_options": (
+                    {"source_cleanup_paths": [str(p) for p in outcome.source_paths]}
+                    if outcome.source_paths else {}
+                ),
                 "output_paths": [str(p) for p in files],
                 "output_titles": titles,
                 "prowlarr_key": key,
@@ -956,7 +962,7 @@ class ProwlarrPlugin(ArchiverPlugin):
         )
         if internal and mode == "move" and status.content_path is not None:
             shutil.rmtree(Path(record.handle.get("save_path", "")), ignore_errors=True)
-        return _Outcome(files=imported)
+        return _Outcome(files=imported, source_paths=list(files))
 
 
 def _is_config_error(exc: Exception) -> bool:

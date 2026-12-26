@@ -271,6 +271,9 @@ class PipelineConfig:
     
     # Cleanup (remove local files after successful upload)
     cleanup_enabled: bool = False
+    # Final-stage source cleanup: after sync, delete downloaded source
+    # files (e.g. torrent-client content kept by deleteFiles=false).
+    source_cleanup_enabled: bool = False
 
     # Speed history monitoring — when enabled, the daemon samples download/
     # encrypt/upload speeds from pipeline progress events and persists them
@@ -652,6 +655,8 @@ def _load_from_env(config: HavenConfig, prefix: str) -> HavenConfig:
     
     if env_val := os.environ.get(f"{prefix}CLEANUP_ENABLED"):
         config.pipeline.cleanup_enabled = env_val.lower() in ("true", "1", "yes")
+    if env_val := os.environ.get(f"{prefix}SOURCE_CLEANUP_ENABLED"):
+        config.pipeline.source_cleanup_enabled = env_val.lower() in ("true", "1", "yes")
     if env_val := os.environ.get(f"{prefix}SPEED_HISTORY_ENABLED"):
         config.pipeline.speed_history_enabled = env_val.lower() in ("true", "1", "yes")
     
@@ -857,6 +862,7 @@ def save_config(config: HavenConfig, path: Optional[Path] = None) -> None:
         f"fbl_leaf_concurrency = {config.pipeline.fbl_leaf_concurrency}",
         f"sync_enabled = {str(config.pipeline.sync_enabled).lower()}",
         f"cleanup_enabled = {str(config.pipeline.cleanup_enabled).lower()}",
+        f"source_cleanup_enabled = {str(config.pipeline.source_cleanup_enabled).lower()}",
         f"max_concurrent_videos = {config.pipeline.max_concurrent_videos}",
         f"retry_attempts = {config.pipeline.retry_attempts}",
         "",
@@ -1396,6 +1402,7 @@ def _config_to_dict(config: HavenConfig, mask_secrets: bool = True) -> dict[str,
             "sync_enabled": config.pipeline.sync_enabled,
             "encrypt_cid_for_arkiv": config.pipeline.encrypt_cid_for_arkiv,
             "cleanup_enabled": config.pipeline.cleanup_enabled,
+            "source_cleanup_enabled": config.pipeline.source_cleanup_enabled,
             "speed_history_enabled": config.pipeline.speed_history_enabled,
             "arkiv_contract": config.pipeline.arkiv_contract,
             "max_concurrent_videos": config.pipeline.max_concurrent_videos,

@@ -767,6 +767,13 @@ class PipelineBuilder:
         self._steps.append(SyncStep(config=step_config))
         return self
     
+    def with_source_cleanup(self, enabled: bool = False) -> "PipelineBuilder":
+        """Add the final source-cleanup step (after sync)."""
+        from haven_cli.pipeline.steps.source_cleanup_step import SourceCleanupStep
+        step_config = {**self._config, "source_cleanup_enabled": enabled}
+        self._steps.append(SourceCleanupStep(config=step_config))
+        return self
+
     def with_cleanup(self, enabled: bool = False) -> "PipelineBuilder":
         """Add the cleanup step to the pipeline.
         
@@ -789,7 +796,7 @@ class PipelineBuilder:
     def with_default_steps(self) -> "PipelineBuilder":
         """Add all default pipeline steps.
         
-        Adds: ingest → analyze → encrypt → upload → cleanup → sync
+        Adds: ingest → analyze → encrypt → upload → cleanup → sync → source_cleanup
         
         Returns:
             Self for method chaining
@@ -802,6 +809,7 @@ class PipelineBuilder:
             .with_upload()
             .with_cleanup()
             .with_sync()
+            .with_source_cleanup()
         )
     
     def with_upload_phase_steps(
@@ -914,7 +922,7 @@ def create_default_pipeline(
     builder.with_upload() if upload_enabled else None  # Upload step is always added but can be skipped via context
     builder.with_cleanup(enabled=cleanup_enabled)
     builder.with_sync(enabled=sync_enabled)
-    
+    builder.with_source_cleanup(enabled=get_config_value("source_cleanup_enabled", False))
     return builder.build()
 
 

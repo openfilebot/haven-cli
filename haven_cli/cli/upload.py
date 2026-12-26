@@ -231,6 +231,7 @@ def upload(
     upload_enabled = get_config_value("upload_enabled", True)
     sync_enabled = get_config_value("sync_enabled", False) and not skip_arkiv
     cleanup_enabled = get_config_value("cleanup_enabled", False)
+    source_cleanup_enabled = get_config_value("source_cleanup_enabled", False)
     
     configured_chain = evm_chain or get_config_value("evm_chain", None)
     normalized_evm_chain: Optional[str] = None
@@ -315,6 +316,7 @@ def upload(
         "upload_enabled": upload_enabled,
         "arkiv_sync_enabled": sync_enabled,
         "cleanup_enabled": cleanup_enabled,
+        "source_cleanup_enabled": source_cleanup_enabled,
         # Tier 1 pre-upload deduplication. Default is enabled; --no-dedup
         # / --force bypasses it. See docs/BATCH_SYNC_TIER1_PREUPLOAD_DEDUP.md.
         "dedup_enabled": not no_dedup,

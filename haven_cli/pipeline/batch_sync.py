@@ -106,6 +106,14 @@ class BatchSyncProcessor:
             ctx.touch()
             await self._update_database(ctx, result["entity_key"])
 
+        # Final stage: now that sync has landed, optionally free the
+        # downloaded source files (storage minimization).
+        from haven_cli.pipeline.steps.source_cleanup_step import SourceCleanupStep
+
+        _cleanup = SourceCleanupStep()
+        for ctx in batch:
+            if not await _cleanup.should_skip(ctx):
+                await _cleanup.process(ctx)
         self._processed_batches += 1
         self._total_entities_created += len(results)
 
