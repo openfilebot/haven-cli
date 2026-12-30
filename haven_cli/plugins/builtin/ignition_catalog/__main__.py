@@ -30,6 +30,7 @@ from .download import (
 )
 
 DEFAULT_SITEMAP = "https://ignition4.customsforge.com/sitemap.xml"
+DEFAULT_WATCH_INTERVAL_SECONDS = 3600
 DEFAULT_UA = os.environ.get(
     "HAVEN_GUITAR_FEED_UA",
     "HavenGuitarFeed/0.6.1 (metadata research)",
@@ -78,7 +79,12 @@ def _build_parser() -> argparse.ArgumentParser:
     poll.add_argument("--request-interval", type=float, default=2.0)
     poll.add_argument("--user-agent", default=DEFAULT_UA)
     poll.add_argument("--watch", action="store_true")
-    poll.add_argument("--interval-seconds", type=int, default=21600)
+    poll.add_argument(
+        "--interval-seconds",
+        type=int,
+        default=DEFAULT_WATCH_INTERVAL_SECONDS,
+        help="Watch interval in seconds (default: 3600, one hour)",
+    )
     poll.add_argument(
         "--site-automation-approved",
         action="store_true",
@@ -110,7 +116,12 @@ def _build_parser() -> argparse.ArgumentParser:
     catalog.add_argument("--initial-pages", type=int, default=1)
     catalog.add_argument("--max-pages", type=int, default=20)
     catalog.add_argument("--watch", action="store_true")
-    catalog.add_argument("--interval-seconds", type=int, default=21600)
+    catalog.add_argument(
+        "--interval-seconds",
+        type=int,
+        default=DEFAULT_WATCH_INTERVAL_SECONDS,
+        help="Watch interval in seconds (default: 3600, one hour)",
+    )
     catalog.add_argument("--request-interval", type=float, default=2.5)
     catalog.add_argument("--cookie-env", default=COOKIE_ENV)
     catalog.add_argument("--user-agent", default=DEFAULT_UA)
@@ -142,7 +153,12 @@ def _build_parser() -> argparse.ArgumentParser:
     get.add_argument("--download-dir", default="downloads/ignition")
     get.add_argument("--riffgrep", default="riffgrep")
     get.add_argument("--platform", choices=["pc", "mac"], default="pc")
-    get.add_argument("--daily-limit", type=int, default=5)
+    get.add_argument(
+        "--daily-limit",
+        type=int,
+        default=0,
+        help="Optional downloads-per-day budget; 0 means unlimited (default)",
+    )
     get.add_argument("--cookie-env", default=COOKIE_ENV)
 
     resume = sub.add_parser(
@@ -167,8 +183,8 @@ def _poll_once(args: argparse.Namespace) -> dict[str, int]:
             "CustomsForge requires staff approval for bots/scrapers; fixture "
             "replay needs no approval flag."
         )
-    if args.watch and not offline and args.interval_seconds < 3600:
-        raise ValueError("Live watch interval must be at least 3600 seconds")
+    if args.watch and args.interval_seconds < 1:
+        raise ValueError("Watch interval must be at least 1 second")
 
     with Store(args.db) as store:
         http: Any
@@ -194,7 +210,7 @@ def _poll_once(args: argparse.Namespace) -> dict[str, int]:
         else:
             http = HttpClient(
                 user_agent=args.user_agent,
-                min_request_interval_seconds=max(2.0, args.request_interval),
+                min_request_interval_seconds=args.request_interval,
             )
         source = IgnitionChampionshipSource(
             http=http,
@@ -250,7 +266,7 @@ def _rsplaylist_search(args: argparse.Namespace) -> int:
         else:
             http = HttpClient(
                 user_agent=args.user_agent,
-                min_request_interval_seconds=max(2.0, args.request_interval),
+                min_request_interval_seconds=args.request_interval,
             )
             client = RSPlaylistClient(http=http, store=store)
         result = client.search(args.query)
@@ -276,8 +292,8 @@ def _catalog_once(args: argparse.Namespace) -> dict[str, int]:
             raise ValueError("Offline replay cannot watch or request live enrichment")
         fetch = fixtures(args.catalog_file)
     else:
-        if args.watch and args.interval_seconds < 3600:
-            raise ValueError("Live watch interval must be at least 3600 seconds")
+        if args.watch and args.interval_seconds < 1:
+            raise ValueError("Watch interval must be at least 1 second")
         fetch = CatalogTransport(
             approved=args.site_automation_approved,
             user_agent=args.user_agent,
@@ -326,8 +342,9 @@ def _download(args: argparse.Namespace) -> int:
                 raise ValueError("--id must be a positive number")
             candidates = [Candidate(args.id, "manual")]
         else:
-            limit = min(1, downloader.remaining_today())
-            candidates = downloader.pending(args.db, limit)
+            remaining = downloader.remaining_today()
+            limit = 1 if remaining is None else min(1, remaining)
+            candidates = downloader.pending(args.db, limit) if limit else []
     except (PermissionError, ValueError, OSError, sqlite3.Error) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2

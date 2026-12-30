@@ -15,6 +15,7 @@ import logging
 import re
 import shutil
 import sqlite3
+import time
 from contextlib import closing
 from email.message import Message
 from pathlib import Path
@@ -30,6 +31,7 @@ from haven_cli.plugins.base import (
 )
 
 from . import feedpak
+from .catalog import CatalogTransport, IgnitionCatalogSource
 from .core import (
     FeedAccessError,
     FeedError,
@@ -63,6 +65,7 @@ _SETTING_KEYS = {
     "daily_limit",
     "timeout_seconds",
     "cookie_env",
+    "feed",
 }
 
 
@@ -106,9 +109,10 @@ class IgnitionCatalogPlugin(ArchiverPlugin):
                     "download_dir": {"type": "string"},
                     "riffgrep_path": {"type": "string", "default": "riffgrep"},
                     "platform": {"type": "string", "enum": ["pc", "mac"]},
-                    "daily_limit": {"type": "integer", "default": 5},
+                    "daily_limit": {"type": "integer", "minimum": 0, "default": 0},
                     "timeout_seconds": {"type": "integer", "default": 1800},
                     "cookie_env": {"type": "string"},
+                    "feed": {"type": "string", "enum": ["rsplaylist", "newest"]},
                 },
                 "required": ["db"],
             },
@@ -176,7 +180,7 @@ class IgnitionCatalogPlugin(ArchiverPlugin):
             download_dir=settings.get("download_dir", "downloads/ignition"),
             riffgrep=settings.get("riffgrep_path", "riffgrep"),
             platform=settings.get("platform", "pc"),
-            daily_limit=settings.get("daily_limit", 5),
+            daily_limit=settings.get("daily_limit", 0),
             timeout_seconds=settings.get("timeout_seconds", 1800),
             cookie_env=settings.get("cookie_env", DEFAULT_COOKIE_ENV),
         )
@@ -202,6 +206,30 @@ class IgnitionCatalogPlugin(ArchiverPlugin):
         if query is not None and (not isinstance(query, str) or not query.strip()):
             raise ValueError("search_query must be a nonempty string")
         return query.strip() if query else None
+
+    def _newest(self) -> bool:
+        """Whether to follow Ignition's own newest list: the default without a search."""
+        settings = self._settings()
+        feed = settings.get("feed", "rsplaylist" if settings.get("search_query") else "newest")
+        if feed not in ("rsplaylist", "newest"):
+            raise ValueError("feed must be rsplaylist or newest")
+        return feed == "newest"
+
+    def _poll_newest(self) -> None:
+        """Record songs added or updated since the last poll, using the user's login.
+
+        The job schedule controls how often this runs. One invocation still only
+        offers one song to the pipeline by default, so frequent polling does not
+        turn into a bulk download.
+        """
+        fetch = CatalogTransport(
+            approved=True,
+            user_agent="HavenGuitarFeed/0.6.1",
+            cookie_env=self._settings().get("cookie_env", DEFAULT_COOKIE_ENV),
+        )
+        with Store(self._db()) as store:
+            store.kv_put("newest_poll", "started", {"at": time.time()})
+            IgnitionCatalogSource(store=store, fetch=fetch).poll()
 
     def _refresh(self, query: str) -> set[int]:
         http = HttpClient(user_agent="HavenGuitarFeed/0.6.1", opener=build_opener(_NoRedirect()))
@@ -247,12 +275,13 @@ class IgnitionCatalogPlugin(ArchiverPlugin):
         errors: list[str] = []
         try:
             query = self._query()
+            newest = self._newest()
         except ValueError as exc:
             return [str(exc)]
         if (
             not self._settings().get("db")
             or self._db().is_dir()
-            or (not self._db().is_file() and not (query and self._downloading()))
+            or (not self._db().is_file() and not ((query or newest) and self._downloading()))
         ):
             errors.append("Set db to an existing catalog SQLite file")
         if self._downloading():
@@ -285,17 +314,23 @@ class IgnitionCatalogPlugin(ArchiverPlugin):
 
     def _read(self, after: int, limit: int) -> list[MediaSource]:
         query = self._query() if self._downloading() else None
-        if not query and not self._db().is_file():
+        newest = self._downloading() and self._newest()
+        if not (query or newest) and not self._db().is_file():
             raise ValueError("Missing catalog database")
         if self._downloading():
             # A scheduled job cannot advance after_id, so offer what is still
-            # to be fetched, within today's allowance.
+            # to be fetched. The default remains one song per run.
             downloader = self._downloader()
             downloader.resume()  # a stop lasts only for the run that hit it
-            if not downloader.remaining_today():
+            remaining = downloader.remaining_today()
+            if remaining == 0:
                 return []
-            count = min(limit, self._per_run(), downloader.remaining_today())
-            ids = self._refresh(query) if query else None
+            count = min(limit, self._per_run())
+            if remaining is not None:
+                count = min(count, remaining)
+            if newest:
+                self._poll_newest()
+            ids = self._refresh(query) if query and not newest else None
             target = self._settings().get("cdlc_id")
             if target is not None:
                 ids = {target} if ids is None else ids.intersection({target})

@@ -86,6 +86,8 @@ def _item(identity: str, cells: dict[str, list[str]], host: str | None) -> Catal
         values[k] for k in ("artist", "title", "member", "version")
     ):
         raise FeedParseError("Missing catalog metadata or changed cell layout")
+    if values["updated"] == "-":  # the live list shows this until a first update
+        values["updated"] = values["added"]
     for key in ("added", "updated"):
         try:
             values[key] = datetime.strptime(values[key], "%m/%d/%Y").date().isoformat()
@@ -281,8 +283,8 @@ class CatalogTransport:
     ) -> None:
         if approved is not True:
             raise FeedAccessError("Staff permission and --site-automation-approved required")
-        if not math.isfinite(interval) or interval < 2.5:
-            raise ValueError("Request interval must be at least 2.5 seconds")
+        if not math.isfinite(interval) or interval < 0:
+            raise ValueError("Request interval must be a finite, non-negative number")
         if not re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]*", cookie_env):
             raise ValueError("Invalid environment variable name")
         if not re.fullmatch(r"[ -~]+", user_agent):

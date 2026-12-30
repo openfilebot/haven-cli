@@ -512,10 +512,11 @@ class TestSchedulerStatus:
 class TestExecuteJobWrapper:
     """Tests for the _execute_job_wrapper function."""
 
-    def test_wrapper_no_global_scheduler(self, caplog: Any) -> None:
+    @pytest.mark.asyncio
+    async def test_wrapper_no_global_scheduler(self, caplog: Any) -> None:
         """Test wrapper when global scheduler is not set."""
         with caplog.at_level(logging.ERROR):
-            _execute_job_wrapper(str(uuid4()))
+            await _execute_job_wrapper(str(uuid4()))
 
         assert "not initialized" in caplog.text
 
@@ -531,7 +532,7 @@ class TestExecuteJobWrapper:
         # Note: We can't easily test the full execution without complex mocking,
         # but we can verify it doesn't crash
         with caplog.at_level(logging.WARNING):
-            _execute_job_wrapper(str(sample_job.job_id))
+            await _execute_job_wrapper(str(sample_job.job_id))
             # Give it a moment to process
             await asyncio.sleep(0.1)
 

@@ -297,7 +297,7 @@ class SchedulerConfig:
     max_concurrent_jobs: int = 2
     
     # Job defaults
-    default_cron: str = "0 */6 * * *"  # Every 6 hours
+    default_cron: str = "hourly_random"  # Hourly at a random minute
     job_timeout: int = 3600  # 1 hour
     
     # Persistence

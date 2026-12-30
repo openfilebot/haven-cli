@@ -132,9 +132,11 @@ class DownloaderTests(DownloadCase):
         self.assertNotIn("secret-value", " ".join(call["argv"]))
         self.assertNotIn(b"secret-value", d.state_path.read_bytes())
 
-    def test_limits_are_enforced(self) -> None:
-        with self.assertRaises(ValueError):
-            self.downloader(daily_limit=26)
+    def test_daily_limit_is_optional_and_has_no_artificial_ceiling(self) -> None:
+        # The old hard ceiling was 25. Users may set any positive budget.
+        self.assertEqual(self.downloader(daily_limit=26).remaining_today(), 26)
+        # The default is unlimited; one-at-a-time execution still applies.
+        self.assertIsNone(self.downloader().remaining_today())
         d = self.downloader(daily_limit=1)
         d.fetch(Candidate(1, "manual"))
         with self.assertRaisesRegex(DownloadError, "Daily limit"):
@@ -237,6 +239,7 @@ class PluginDownloadTests(DownloadCase):
         )
 
         settings = {
+            "feed": "rsplaylist",
             "db": str(self.catalog),
             "download_enabled": True,
             "download_dir": str(self.root / "dl"),

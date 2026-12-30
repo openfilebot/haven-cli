@@ -85,37 +85,29 @@ def get_scheduler(load_jobs: bool = True) -> "JobScheduler":
     return _scheduler_instance
 
 
-def _execute_job_wrapper(job_id: str) -> None:
+async def _execute_job_wrapper(job_id: str) -> None:
     """Module-level wrapper function for job execution.
 
     This function is used by APScheduler instead of a bound method to avoid
     pickling the JobScheduler instance. It uses a global reference to the
     scheduler to execute jobs.
 
+    It must stay a coroutine: AsyncIOExecutor runs coroutines on the daemon's
+    event loop but plain functions in a worker thread. A private loop in that
+    thread only turns while a job runs, stalling the background pipeline tasks
+    a job leaves behind until the next scheduled run.
+
     Args:
         job_id: ID of the recurring job to execute (as string)
     """
-    global _global_scheduler
     if _global_scheduler is None:
         logger.error("Job scheduler not initialized, cannot execute job")
         return
 
     try:
-        # Get or create event loop
-        try:
-            loop = asyncio.get_event_loop()
-        except RuntimeError:
-            loop = asyncio.new_event_loop()
-            asyncio.set_event_loop(loop)
-
-        # Convert string back to UUID
-        job_uuid = UUID(job_id)
-
-        # Run the async _execute_job method
-        loop.run_until_complete(_global_scheduler._job_callback(job_uuid))
+        await _global_scheduler._job_callback(UUID(job_id))
     except Exception as e:
         logger.error(f"Error in job execution wrapper for job {job_id}: {e}")
-
 
 class JobStatus(Enum):
     """Status of a scheduled job."""

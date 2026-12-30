@@ -263,7 +263,7 @@ disabled_plugins = []
 # cdlc_id = 12345                          # Optional exact Ignition ID
 # download_enabled = true                  # false = metadata only
 # max_sources_per_run = 1                  # Keep one song per job
-# daily_limit = 5
+# daily_limit = 0                         # Optional daily budget; 0 = unlimited
 # platform = "pc"                          # "pc" or "mac"
 # cookie_env = "HAVEN_IGNITION_REMEMBER_COOKIE"
 # pipeline_options = { vlm_enabled = false }  # User-controlled Haven pipeline

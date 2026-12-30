@@ -8,6 +8,9 @@ RSPlaylist catalog, downloads one song per run with
 It is a built-in plugin. Its defaults are:
 
 - one song per discovery run (`max_sources_per_run = 1`)
+- one-hour default schedule (`--interval-seconds 3600` for watch mode, or an
+  hourly job), which is also the recommended interval
+- no daily download cap unless `daily_limit` is set to a positive number
 - exact Ignition ID selection when `cdlc_id` is set
 - downloads on (`download_enabled = true`); `false` is metadata-only
 - user-controlled `pipeline_options`, with `generic_files_enabled` defaulting
@@ -61,7 +64,7 @@ search_query = "artist title"
 cdlc_id = 12345
 download_enabled = true
 max_sources_per_run = 1
-daily_limit = 5
+daily_limit = 0             # 0 = unlimited; set a positive daily budget if wanted
 platform = "pc"
 pipeline_options = { vlm_enabled = false }
 ```
@@ -80,13 +83,47 @@ song, which is tried up to three times, a day apart.
 
 The downloader stores its own state under the download directory.
 
+## Follow the newest list
+
+Without a `search_query`, each run reads Ignition's own newest list with your
+login and fetches what is new (`feed = "newest"`). Setting `search_query` uses
+RSPlaylist instead. The first run records one page (25 songs); later runs read
+until they reach songs they have already seen.
+
+The job schedule controls how often the list is read. **Once per hour is
+recommended** for normal use. Faster user-selected schedules remain available,
+but they are usually unnecessary and create more requests. Discovery offers only
+one song per run by default (`max_sources_per_run = 1`), and the downloader
+refuses to run two downloads concurrently. To keep a daily budget, set
+`daily_limit` to a positive number; `0` leaves the choice to the schedule.
+
 ## Schedule and operate
 
 ```sh
 haven jobs create \
   --plugin IgnitionCatalogPlugin \
-  --schedule "0 */6 * * *" \
+  --schedule "0 * * * *" \
   --on-success archive_new
+```
+
+This runs once per hour, the recommended interval. The scheduler accepts other
+user-selected intervals, but hourly checks are sufficient for normal use. Each
+run still downloads at most one new song with the default `max_sources_per_run = 1`.
+Watch mode uses the same one-hour default:
+
+```sh
+haven guitar-feed poll-catalog --watch
+# Equivalent to --interval-seconds 3600
+```
+
+To run unattended on Linux, put `config.toml` in a service directory and start
+the daemon with its checker. The script restarts the daemon if it exits, and
+every 10 minutes verifies new songs end to end, writing `data/status.json`.
+Create the job with `HAVEN_CONFIG_DIR` and `HAVEN_DATA_DIR` pointing at the
+same directory.
+
+```sh
+scripts/run-ignition-service.sh /path/to/service /path/to/env-file
 ```
 
 Useful maintenance commands:

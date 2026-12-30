@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import re
 import sqlite3
@@ -192,6 +193,11 @@ class HttpClient:
         min_request_interval_seconds: float = 2.0,
         opener: Any | None = None,
     ) -> None:
+        if (
+            not math.isfinite(min_request_interval_seconds)
+            or min_request_interval_seconds < 0
+        ):
+            raise ValueError("Request interval must be a finite, non-negative number")
         self.user_agent = user_agent
         self.timeout_seconds = timeout_seconds
         self.min_request_interval_seconds = min_request_interval_seconds

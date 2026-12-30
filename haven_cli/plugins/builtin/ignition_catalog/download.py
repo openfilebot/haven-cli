@@ -24,7 +24,6 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_COOKIE_ENV = "HAVEN_IGNITION_REMEMBER_COOKIE"
-MAX_DAILY_LIMIT = 25
 MAX_ATTEMPTS = 3
 RETRY_AFTER_SECONDS = 86_400
 DAY_SECONDS = 86_400
@@ -92,14 +91,14 @@ class Downloader:
         download_dir: str | Path,
         riffgrep: str = "riffgrep",
         platform: str = "pc",
-        daily_limit: int = 5,
+        daily_limit: int = 0,
         timeout_seconds: int = 1800,
         cookie_env: str = DEFAULT_COOKIE_ENV,
     ) -> None:
         if platform not in ("pc", "mac"):
             raise ValueError("platform must be pc or mac")
-        if not 1 <= int(daily_limit) <= MAX_DAILY_LIMIT:
-            raise ValueError(f"daily_limit must be between 1 and {MAX_DAILY_LIMIT}")
+        if int(daily_limit) < 0:
+            raise ValueError("daily_limit must be 0 (unlimited) or a positive integer")
         if int(timeout_seconds) < 1:
             raise ValueError("timeout_seconds must be positive")
         self.root = Path(download_dir).expanduser().resolve()
@@ -152,7 +151,10 @@ class Downloader:
             db.execute("DELETE FROM halt")
         return reason
 
-    def remaining_today(self) -> int:
+    def remaining_today(self) -> int | None:
+        """Remaining downloads in the user's daily budget, or None if unlimited."""
+        if self.daily_limit == 0:
+            return None
         with closing(self._db()) as db:
             used = db.execute(
                 "SELECT COUNT(*) FROM attempts WHERE started_at > ?",
@@ -226,12 +228,13 @@ class Downloader:
                     (now - self.timeout - 60,),
                 ).fetchone():
                     raise DownloadError("Another download is already running")
-                used = db.execute(
-                    "SELECT COUNT(*) FROM attempts WHERE started_at > ?",
-                    (now - DAY_SECONDS,),
-                ).fetchone()[0]
-                if used >= self.daily_limit:
-                    raise DownloadError(f"Daily limit of {self.daily_limit} reached")
+                if self.daily_limit:
+                    used = db.execute(
+                        "SELECT COUNT(*) FROM attempts WHERE started_at > ?",
+                        (now - DAY_SECONDS,),
+                    ).fetchone()[0]
+                    if used >= self.daily_limit:
+                        raise DownloadError(f"Daily limit of {self.daily_limit} reached")
                 cursor = db.execute(
                     "INSERT INTO attempts(cdlc_id,release,status,started_at) "
                     "VALUES (?,?,'running',?)",

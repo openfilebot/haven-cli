@@ -248,9 +248,8 @@ class CommandTests(unittest.TestCase):
             with patch.dict(os.environ, {COOKIE_ENV: value}):
                 self.assertEqual(self.cli("--site-automation-approved"), 3)
         for opt in (
-            ["--request-interval", "2.4"],
             ["--request-interval", "nan"],
-            ["--watch", "--interval-seconds", "3599"],
+            ["--watch", "--interval-seconds", "0"],
         ):
             self.assertEqual(self.cli("--site-automation-approved", *opt), 2)
         self.conn.assert_not_called()
@@ -318,6 +317,9 @@ class CommandTests(unittest.TestCase):
             fetch("", 2)
             sleep.assert_called_once_with(2.5)
 
+        # The interval is a default, not a floor: the user may choose the pace.
+        CatalogTransport(approved=True, user_agent="test", interval=0)
+
     def test_haven_registry_contract(self) -> None:
         from haven_cli.plugins.builtin.ignition_catalog.plugin import (
             IgnitionCatalogPlugin,
@@ -347,3 +349,57 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(asyncio.run(instance.discover_sources_for({"after_id": 1})), songs[1:])
         self.assertFalse(asyncio.run(instance.archive(songs[0])).success)
         self.conn.assert_not_called()
+
+
+LIVE_ROW = """<table><tr wire:key="cdlc-7" data-cdlc-id="7">
+<td class="add"></td><td class="artist">A</td><td class="title">T</td>
+<td class="album">B</td><td class="tuning">E Standard</td><td class="member">M</td>
+<td class="added">12/30/2026</td><td class="updated">-</td><td class="parts">L R</td>
+<td class="version">1</td><td class="year">2026</td><td class="duration">3:00</td>
+<td class="downloads">1</td></tr></table>"""
+
+
+def test_never_updated_song_is_dated_by_when_it_was_added() -> None:
+    (row,) = parse_catalog_page(LIVE_ROW).rows
+    assert row.source_updated_at == "2026-12-30"
+
+
+def test_newest_feed_offers_new_songs_without_a_search(tmp_path, monkeypatch) -> None:
+    from haven_cli.plugins.builtin.ignition_catalog import IgnitionCatalogPlugin
+    from haven_cli.plugins.builtin.ignition_catalog import plugin as module
+
+    monkeypatch.setattr(module, "CatalogTransport", lambda **_: lambda query, page: LIVE_ROW)
+    instance = IgnitionCatalogPlugin(
+        {"feed": "newest", "db": str(tmp_path / "c.db"), "download_dir": str(tmp_path / "d")}
+    )
+
+    (source,) = instance._read(0, 100)
+
+    assert source.source_id.startswith("ignition:7:")
+
+
+def test_newest_list_is_the_default_and_can_be_read_every_minute(
+    tmp_path, monkeypatch
+) -> None:
+    from haven_cli.plugins.builtin.ignition_catalog import IgnitionCatalogPlugin
+    from haven_cli.plugins.builtin.ignition_catalog import plugin as module
+
+    reads = []
+    monkeypatch.setattr(
+        module, "CatalogTransport", lambda **_: lambda query, page: reads.append(page) or LIVE_ROW
+    )
+    instance = IgnitionCatalogPlugin(
+        {"db": str(tmp_path / "c.db"), "download_dir": str(tmp_path / "d")}
+    )
+    clock = [1_000_000.0]
+    monkeypatch.setattr(module.time, "time", lambda: clock[0])
+
+    instance._poll_newest()
+    clock[0] += 60
+    instance._poll_newest()
+    assert len(reads) == 2
+
+    clock[0] += 3600
+    instance._poll_newest()
+    assert len(reads) == 3
+    assert instance._newest()
