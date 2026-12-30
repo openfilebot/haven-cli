@@ -2,7 +2,7 @@
 
 Covers:
   - every pin in pyproject.toml uses exact ``==`` comparison
-  - croniter 7.0.0 API as used by haven_cli (constructor + ``get_next``,
+  - croniter 8.0.1 API as used by haven_cli (constructor + ``get_next``,
     invalid expressions raise ``ValueError`` so call sites can report them)
   - Pillow 13.0.0 ``Image.Resampling`` API as used by ``media/frames.py``
 """
@@ -48,24 +48,23 @@ def test_installed_versions_match_pins_for_upgraded_packages() -> None:
 
     expected = {
         "hatchling": "1.33.0",
-        "typer": "0.29.0",
-        "pydantic": "2.14.3",
-        "pydantic-settings": "2.16.2",
-        "croniter": "7.0.0",
+        "typer": "0.31.1",
+        "pydantic": "2.14.4",
+        "pydantic-settings": "2.16.4",
+        "croniter": "8.0.1",
         "Pillow": "13.0.0",
-        "SQLAlchemy": "2.1.8",
-        "fastapi": "0.162.2",
-        "python-dotenv": "1.2.4",
-        "livekit": "1.2.1",
-        "av": "19.0.2",
-        "python-multipart": "0.0.33",
-        "yt-dlp": "2026.10.26",
-        "cryptography": "50.0.2",
-        "tomli": "2.5.0",
+        "SQLAlchemy": "2.1.10",
+        "fastapi": "0.170.4",
+        "python-dotenv": "1.2.5",
+        "livekit": "1.4.0",
+        "av": "19.1.0",
+        "python-multipart": "0.0.37",
+        "yt-dlp": "2026.12.12",
+        "cryptography": "51.0.1",
         "pytest": "9.2.0",
-        "pytest-asyncio": "1.4.1.post1",
-        "mypy": "2.4.1",
-        "ruff": "0.17.4",
+        "pytest-asyncio": "1.5.0",
+        "mypy": "2.5.0",
+        "ruff": "0.17.8",
     }
     for name, want in expected.items():
         assert meta.version(name) == want, (
@@ -73,7 +72,7 @@ def test_installed_versions_match_pins_for_upgraded_packages() -> None:
         )
 
 
-def test_croniter_7_get_next() -> None:
+def test_croniter_8_get_next() -> None:
     from croniter import croniter  # type: ignore[import-untyped]
 
     base = datetime(2010, 1, 25, 4, 46, tzinfo=UTC)
@@ -82,7 +81,7 @@ def test_croniter_7_get_next() -> None:
     assert it.get_next(datetime) == datetime(2010, 1, 25, 4, 55, tzinfo=UTC)
 
 
-def test_croniter_7_invalid_raises_value_error() -> None:
+def test_croniter_8_invalid_raises_value_error() -> None:
     from croniter import croniter  # type: ignore[import-untyped]
 
     with pytest.raises(ValueError):
@@ -97,15 +96,15 @@ def test_pillow_13_resampling_lanczos() -> None:
     assert resized.size == (16, 16)
 
 
-def test_js_services_synapse_core_is_pinned_to_0_13_1() -> None:
-    """The JS bridge must build against synapse-core 0.13.1 under Node.js."""
+def test_js_services_synapse_core_is_pinned_to_0_13_5() -> None:
+    """The JS bridge must build against synapse-core 0.13.5 under Node.js."""
     js_services = _REPO / "js-services"
     package = json.loads((js_services / "package.json").read_text())
     lock = json.loads((js_services / "package-lock.json").read_text())
 
     assert not (js_services / "deno.json").exists(), "deno.json must be removed after Node migration"
     assert package["type"] == "module"
-    assert package["dependencies"]["@filoz/synapse-core"] == "0.13.1"
+    assert package["dependencies"]["@filoz/synapse-core"] == "0.13.5"
     assert (
-        lock["packages"]["node_modules/@filoz/synapse-core"]["version"] == "0.13.1"
+        lock["packages"]["node_modules/@filoz/synapse-core"]["version"] == "0.13.5"
     ), "package-lock.json top-level synapse-core pin is stale"

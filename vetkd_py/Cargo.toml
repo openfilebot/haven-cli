@@ -12,7 +12,7 @@ crate-type = ["cdylib"]
 
 [dependencies]
 pyo3 = { version = "=0.30.1", features = ["extension-module"] }
-ic-vetkeys = "0.9.0"
+ic-vetkeys = "=0.9.0"
 # VetKDKeyId / VetKDCurve must match ic-vetkeys 0.9.0, which pulls
 # ic-management-canister-types 0.7.1 via ic-cdk-management-canister 0.1.1.
 ic-management-canister-types = "=0.7.1"

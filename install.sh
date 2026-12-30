@@ -139,7 +139,7 @@ check_vetkd_py() {
 
     if ! command -v maturin &> /dev/null; then
         print_info "Installing maturin (needed to build the vetkd_py native extension)..."
-        $PIP_CMD install maturin==1.16.0 --break-system-packages || {
+        $PIP_CMD install maturin==1.17.3 --break-system-packages || {
             print_error "Failed to install maturin; cannot build vetkd_py for Python $PYTHON_VERSION"
             return 1
         }
