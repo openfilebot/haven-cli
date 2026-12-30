@@ -38,7 +38,8 @@ retire the local patch.
 
 ## Feedpak conversion
 
-Each download is converted to `.feedpak`, and only the feedpak is published.
+Each download is converted to `.feedpak`, the `.psarc` is then deleted, and only
+the feedpak is published.
 Players need no keys to open it. The conversion uses
 [psarc2feedpak](https://github.com/carelesshangman/psarc2feedpak):
 

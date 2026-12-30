@@ -381,11 +381,12 @@ class IgnitionCatalogPlugin(ArchiverPlugin):
             if gone := feedpak.missing():  # before spending a download
                 raise feedpak.ConvertError(f"Cannot convert to feedpak; missing: {', '.join(gone)}")
             downloader = self._downloader()
-            files = [
-                package
-                for psarc in await asyncio.to_thread(downloader.fetch, candidate)
-                for package in await asyncio.to_thread(feedpak.to_feedpak, psarc)
-            ]
+            files = []
+            for psarc in await asyncio.to_thread(downloader.fetch, candidate):
+                packages = await asyncio.to_thread(feedpak.to_feedpak, psarc)
+                files += packages
+                if psarc not in packages:
+                    psarc.unlink()  # only the feedpak is used from here on
         except (
             DownloadError,
             feedpak.ConvertError,

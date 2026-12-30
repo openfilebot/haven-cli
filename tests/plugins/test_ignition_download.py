@@ -256,6 +256,20 @@ class PluginDownloadTests(DownloadCase):
         self.assertEqual(result.metadata["output_paths"], [result.output_path])
         self.assertEqual(result.metadata["pipeline_options"], {"generic_files_enabled": True})
 
+    def test_removes_the_psarc_once_converted(self) -> None:
+        def convert(psarc):
+            package = psarc.with_suffix(".feedpak")
+            package.write_bytes(b"feedpak")
+            return [package]
+
+        plugin = self.plugin()
+        [source] = asyncio.run(plugin.discover_sources())
+        with patch("haven_cli.plugins.builtin.ignition_catalog.feedpak.to_feedpak", convert):
+            result = asyncio.run(plugin.archive(source))
+        self.assertTrue(result.success, result.error)
+        self.assertTrue(Path(result.output_path).is_file())
+        self.assertEqual(list((self.root / "dl").rglob("*.psarc")), [])
+
     def test_passes_the_users_pipeline_options_through(self) -> None:
         mine = {"encrypt": False, "upload_enabled": True}
         plugin = self.plugin(pipeline_options=mine)
