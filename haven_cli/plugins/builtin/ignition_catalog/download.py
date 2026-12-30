@@ -37,14 +37,12 @@ _PASSED_ENV = {
     "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY",
 }  # fmt: skip
 
-# riffgrep messages that come from Ignition itself. File host errors must not
-# match: a dead Drive link is one song's problem, these stop everything.
+# riffgrep messages that come from Ignition itself and end the current run; the
+# next run starts again. Anything else is one song's failure. "no download
+# button" is one of those: a removed song and a dead MediaFire link both say it.
 _HALTS = (
     ("human_check", re.compile(r"Ignition (asks for|wants) a (quick )?human check")),
     ("login", re.compile(r"not logged in to Ignition|cookie in what was given")),
-    # A check served as an ordinary page looks like this to riffgrep. A removed
-    # song does too; stopping is the safe reading.
-    ("no_download_button", re.compile(r"no download button")),
     (
         "ignition_refused",
         re.compile(
@@ -143,7 +141,7 @@ class Downloader:
         return row[0] if row else None
 
     def stop(self, reason: str) -> None:
-        if reason not in {"provider_error", *(key for key, _ in _HALTS)}:
+        if reason not in {key for key, _ in _HALTS}:
             raise ValueError("Unknown stop category")
         with closing(self._db()) as db:
             db.execute("INSERT OR IGNORE INTO halt VALUES (1, ?)", (reason,))
@@ -202,7 +200,7 @@ class Downloader:
             with closing(self._db()) as state:
                 done, failures, last = state.execute(
                     "SELECT COALESCE(SUM(status='done'),0), "
-                    "COALESCE(SUM(status!='done'),0), MAX(started_at) "
+                    "COALESCE(SUM(status NOT IN ('done','halted')),0), MAX(started_at) "
                     "FROM attempts WHERE cdlc_id=? AND release=?",
                     (candidate.cdlc_id, candidate.release),
                 ).fetchone()
@@ -220,8 +218,7 @@ class Downloader:
                 row = db.execute("SELECT reason FROM halt").fetchone()
                 if row:
                     raise DownloadHalted(
-                        f"Downloads are stopped ({row[0]}); resolve it, then run "
-                        "haven guitar-feed download-resume"
+                        f"Downloads are stopped for this run ({row[0]})"
                     )
                 now = time.time()
                 if db.execute(
@@ -306,6 +303,8 @@ class Downloader:
                 for reason, pattern in _HALTS:
                     if pattern.search(output):
                         self.stop(reason)
+                        # Not the song's fault: it keeps its retries.
+                        status = "halted"
                         raise DownloadHalted(f"Downloads stopped: {reason}")
                 raise DownloadError(
                     f"riffgrep could not download CDLC {candidate.cdlc_id} "

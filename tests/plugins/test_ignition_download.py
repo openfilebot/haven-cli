@@ -9,6 +9,7 @@ import os
 import sys
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -140,13 +141,12 @@ class DownloaderTests(DownloadCase):
             d.fetch(Candidate(2, "manual"))
         self.assertEqual(len(self.calls()), 1)
 
-    def test_ignition_refusals_stop_everything_until_resumed(self) -> None:
+    def test_ignition_refusals_stop_the_rest_of_the_run(self) -> None:
         for mode, reason in (
             ("challenge", "human_check"),
             ("login", "login"),
             ("refused", "ignition_refused"),
             ("toast", "ignition_refused"),
-            ("button", "no_download_button"),
         ):
             with self.subTest(mode):
                 self.mode(mode)
@@ -159,6 +159,25 @@ class DownloaderTests(DownloadCase):
                 self.assertEqual(len(self.calls()), before)
                 self.assertEqual(d.resume(), reason)
                 self.assertIsNone(d.halted())
+
+    def test_a_missing_download_button_is_one_songs_failure(self) -> None:
+        self.mode("button")
+        d = self.downloader()
+        with self.assertRaises(DownloadError):
+            d.fetch(Candidate(42, "manual"))
+        self.assertIsNone(d.halted())
+
+    def test_a_refusal_does_not_use_up_the_songs_retries(self) -> None:
+        self.mode("login")
+        d = self.downloader(daily_limit=25)
+        for _ in range(4):
+            [candidate] = d.pending(self.catalog, 10)
+            with self.assertRaises(DownloadHalted):
+                d.fetch(candidate)
+            d.resume()
+            with closing(d._db()) as db:
+                db.execute("UPDATE attempts SET started_at = started_at - 90000")
+        self.assertEqual([c.cdlc_id for c in d.pending(self.catalog, 10)], [42])
 
     def test_host_failure_backs_off_without_halting_or_leaking(self) -> None:
         self.mode("host")
@@ -201,6 +220,16 @@ class DownloaderTests(DownloadCase):
 
 class PluginDownloadTests(DownloadCase):
     """Runs against the checkout's native plugin base classes."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        # The stand-in downloads are not real PSARCs; conversion has its own tests.
+        for name, stub in (("missing", lambda: []), ("to_feedpak", lambda psarc: [psarc])):
+            patcher = patch(
+                f"haven_cli.plugins.builtin.ignition_catalog.feedpak.{name}", stub
+            )
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def plugin(self, **changes):
         from haven_cli.plugins.builtin.ignition_catalog.plugin import (
@@ -255,13 +284,17 @@ class PluginDownloadTests(DownloadCase):
         self.assertEqual(seen, ["42", "100", "101", "102"])
         self.assertEqual(asyncio.run(plugin.discover_sources()), [])
 
-    def test_halt_fails_the_health_check(self) -> None:
+    def test_the_next_run_carries_on_after_a_stop(self) -> None:
+        self.record(item("100"))
         self.mode("challenge")
         plugin = self.plugin()
         [source] = asyncio.run(plugin.discover_sources())
-        self.assertTrue(asyncio.run(plugin.health_check()))
         self.assertFalse(asyncio.run(plugin.archive(source)).success)
-        self.assertFalse(asyncio.run(plugin.health_check()))
+        self.mode("ok")
+        self.assertTrue(asyncio.run(plugin.health_check()))
+        [following] = asyncio.run(plugin.discover_sources())
+        self.assertNotEqual(following.uri, source.uri)
+        self.assertTrue(asyncio.run(plugin.archive(following)).success)
 
     def test_download_can_be_turned_off_and_rejects_other_urls(self) -> None:
         off = self.plugin(download_enabled=False)

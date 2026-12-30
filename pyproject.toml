@@ -60,6 +60,9 @@ dependencies = [
 media = [
     "python-magic==0.4.27",
 ]
+guitar = [
+    "psarc2feedpak @ git+https://github.com/carelesshangman/psarc2feedpak@356d7f234be3d7dc0f7064b9f8c2df0b12b4b250",
+]
 vlm = [
     "vlm-engine==1.1.0",
     # Latest allowed by vlm-engine 1.1.0 / multiplexer-llm 0.4.0 (both require openai==3.29.0).
@@ -78,7 +81,7 @@ icp = [
     "icp-py-core==2.3.1",
 ]
 all = [
-    "haven-cli[media,vlm,blockchain,icp]",
+    "haven-cli[media,guitar,vlm,blockchain,icp]",
 ]
 dev = [
     "icp-py-core==2.3.1",

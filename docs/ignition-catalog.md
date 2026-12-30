@@ -2,8 +2,8 @@
 
 `IgnitionCatalogPlugin` discovers CustomsForge Ignition CDLC through the public
 RSPlaylist catalog, downloads one song per run with
-[riffgrep](https://github.com/muradbu/riffgrep), and hands each `.psarc` to
-Haven's normal pipeline.
+[riffgrep](https://github.com/muradbu/riffgrep), and converts each `.psarc` to
+`.feedpak` for Haven's normal pipeline.
 
 It is a built-in plugin. Its defaults are:
 
@@ -11,7 +11,7 @@ It is a built-in plugin. Its defaults are:
 - exact Ignition ID selection when `cdlc_id` is set
 - downloads on (`download_enabled = true`); `false` is metadata-only
 - user-controlled `pipeline_options`, with `generic_files_enabled` defaulting
-  to `true` so Haven accepts the PSARC
+  to `true` so Haven accepts the feedpak
 
 ## Build the downloader
 
@@ -32,6 +32,21 @@ sh scripts/build-ignition-riffgrep.sh ./riffgrep ./riffgrep-ignition
 Then set `riffgrep_path` to the resulting binary. Keep the binary out of Git.
 When upstream contains equivalent behavior, update the pinned revision and
 retire the local patch.
+
+## Feedpak conversion
+
+Each download is converted to `.feedpak`, and only the feedpak is published.
+Players need no keys to open it. The conversion uses
+[psarc2feedpak](https://github.com/carelesshangman/psarc2feedpak):
+
+```sh
+pip install 'haven-cli[guitar]'
+sh scripts/build-vgmstream.sh /usr/local/bin/vgmstream-cli
+```
+
+`ffmpeg` must be on `PATH` too. A conversion without audio fails the run.
+A song that fails to convert is not downloaded again on its own; its `.psarc`
+stays in `download_dir`.
 
 ## Configure
 
@@ -57,16 +72,13 @@ The plugin reads its authentication cookie from
 not put it in TOML, command arguments, fixtures, logs, or source control. The
 plugin passes it only to the downloader child process.
 
-It never automates login or handles challenges. HTTP 401/403/429, login
-redirects, CAPTCHA/human checks, and unexpected hosts stop downloads. The stop
-is persistent and must be cleared explicitly after its cause is resolved:
+It never automates login or handles challenges, and it runs unattended. HTTP
+401/403/429, login redirects, CAPTCHA/human checks, and unexpected hosts end the
+current run; the next run starts again on its own, and the refused song keeps
+its retries. Any other failure, including a dead file link, affects only that
+song, which is tried up to three times, a day apart.
 
-```sh
-haven guitar-feed download-resume --download-dir ~/haven/downloads/ignition
-```
-
-The downloader stores its own state under the download directory, so
-`--download-dir` must match the configured directory.
+The downloader stores its own state under the download directory.
 
 ## Schedule and operate
 
@@ -84,10 +96,6 @@ Useful maintenance commands:
 haven guitar-feed download --id 73388 \
   --download-dir ~/haven/downloads/ignition \
   --riffgrep /absolute/path/to/riffgrep-ignition
-
-# Resume after a persistent hard stop.
-haven guitar-feed download-resume \
-  --download-dir ~/haven/downloads/ignition
 
 # Inspect local catalog events and export pending Arkiv drafts.
 haven guitar-feed events --db ~/haven/ignition/catalog.db

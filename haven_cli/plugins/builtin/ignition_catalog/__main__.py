@@ -320,6 +320,7 @@ def _download(args: argparse.Namespace) -> int:
             daily_limit=args.daily_limit,
             cookie_env=args.cookie_env,
         )
+        downloader.resume()  # a stop lasts only for the run that hit it
         if args.id is not None:
             if args.id < 1:
                 raise ValueError("--id must be a positive number")

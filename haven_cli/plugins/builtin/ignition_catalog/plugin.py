@@ -1,8 +1,8 @@
 """Haven plugin: list catalog songs and, when enabled, download them.
 
-``archive`` runs riffgrep for a song and returns the .psarc files the way other
-Haven archivers do. Encryption, upload, sync and cleanup follow the user's Haven
-config; ``pipeline_options`` in the plugin settings overrides it for these files.
+``archive`` runs riffgrep for a song, converts the .psarc to feedpak and returns
+those files the way other Haven archivers do. Encryption, upload, sync and
+cleanup follow the user's Haven config; ``pipeline_options`` in the plugin settings overrides it for these files.
 ``max_sources_per_run`` defaults to one song. ``download_enabled = false`` only
 lists catalog events.
 """
@@ -29,6 +29,7 @@ from haven_cli.plugins.base import (
     PluginInfo,
 )
 
+from . import feedpak
 from .core import (
     FeedAccessError,
     FeedError,
@@ -202,15 +203,14 @@ class IgnitionCatalogPlugin(ArchiverPlugin):
             raise ValueError("search_query must be a nonempty string")
         return query.strip() if query else None
 
-    def _refresh(self, query: str, downloader: Downloader) -> set[int]:
+    def _refresh(self, query: str) -> set[int]:
         http = HttpClient(user_agent="HavenGuitarFeed/0.6.1", opener=build_opener(_NoRedirect()))
         with Store(self._db()) as store:
             try:
                 result = RSPlaylistClient(http=http, store=store).search(query)
             except (FeedError, ValueError, TypeError, OverflowError):
-                downloader.stop("provider_error")
                 raise FeedAccessError(
-                    "RSPlaylist discovery stopped; check provider before resuming"
+                    "RSPlaylist discovery failed; the next run tries again"
                 ) from None
             ids = set()
             for row in result.items:
@@ -262,18 +262,14 @@ class IgnitionCatalogPlugin(ArchiverPlugin):
                 downloader = self._downloader()
                 if not shutil.which(downloader.riffgrep):
                     errors.append("riffgrep was not found; set riffgrep_path")
+                if gone := feedpak.missing():
+                    errors.append(f"Cannot convert to feedpak; missing: {', '.join(gone)}")
             except (PermissionError, TypeError, ValueError, OSError) as exc:
                 errors.append(str(exc))
         return errors
 
     async def health_check(self) -> bool:
         problems = self.validate_config()
-        if not problems and self._downloading():
-            reason = self._downloader().halted()
-            if reason:
-                problems = [
-                    f"downloads are stopped ({reason}); run haven guitar-feed download-resume"
-                ]
         for problem in problems:
             logger.warning("%s: %s", self.info.name, problem)
         return not problems
@@ -295,10 +291,11 @@ class IgnitionCatalogPlugin(ArchiverPlugin):
             # A scheduled job cannot advance after_id, so offer what is still
             # to be fetched, within today's allowance.
             downloader = self._downloader()
-            if not downloader.remaining_today() or downloader.halted():
+            downloader.resume()  # a stop lasts only for the run that hit it
+            if not downloader.remaining_today():
                 return []
             count = min(limit, self._per_run(), downloader.remaining_today())
-            ids = self._refresh(query, downloader) if query else None
+            ids = self._refresh(query) if query else None
             target = self._settings().get("cdlc_id")
             if target is not None:
                 ids = {target} if ids is None else ids.intersection({target})
@@ -346,10 +343,17 @@ class IgnitionCatalogPlugin(ArchiverPlugin):
         try:
             options = self._pipeline_options()
             candidate = self._candidate(source)
+            if gone := feedpak.missing():  # before spending a download
+                raise feedpak.ConvertError(f"Cannot convert to feedpak; missing: {', '.join(gone)}")
             downloader = self._downloader()
-            files = await asyncio.to_thread(downloader.fetch, candidate)
+            files = [
+                package
+                for psarc in await asyncio.to_thread(downloader.fetch, candidate)
+                for package in await asyncio.to_thread(feedpak.to_feedpak, psarc)
+            ]
         except (
             DownloadError,
+            feedpak.ConvertError,
             PermissionError,
             TypeError,
             ValueError,
