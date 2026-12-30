@@ -1,0 +1,22 @@
+[
+  {"id": 1, "cdlc_id": 1001, "artist": "A", "title": "A 01", "album": null, "official": 0, "creator": "c1", "updated": 1700000000, "downloads": 1, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 2, "cdlc_id": 1002, "artist": "A", "title": "A 02", "album": null, "official": 0, "creator": "c2", "updated": 1700000001, "downloads": 2, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 3, "cdlc_id": 1003, "artist": "A", "title": "A 03", "album": null, "official": 0, "creator": "c3", "updated": 1700000002, "downloads": 3, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 4, "cdlc_id": 1004, "artist": "A", "title": "A 04", "album": null, "official": 0, "creator": "c4", "updated": 1700000003, "downloads": 4, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 5, "cdlc_id": 1005, "artist": "A", "title": "A 05", "album": null, "official": 0, "creator": "c5", "updated": 1700000004, "downloads": 5, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 6, "cdlc_id": 1006, "artist": "A", "title": "A 06", "album": null, "official": 0, "creator": "c6", "updated": 1700000005, "downloads": 6, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 7, "cdlc_id": 1007, "artist": "A", "title": "A 07", "album": null, "official": 0, "creator": "c7", "updated": 1700000006, "downloads": 7, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 8, "cdlc_id": 1008, "artist": "A", "title": "A 08", "album": null, "official": 0, "creator": "c8", "updated": 1700000007, "downloads": 8, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 9, "cdlc_id": 1009, "artist": "A", "title": "A 09", "album": null, "official": 0, "creator": "c9", "updated": 1700000008, "downloads": 9, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 10, "cdlc_id": 1010, "artist": "A", "title": "A 10", "album": null, "official": 0, "creator": "c10", "updated": 1700000009, "downloads": 10, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 11, "cdlc_id": 1011, "artist": "A", "title": "A 11", "album": null, "official": 0, "creator": "c11", "updated": 1700000010, "downloads": 11, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 12, "cdlc_id": 1012, "artist": "A", "title": "A 12", "album": null, "official": 0, "creator": "c12", "updated": 1700000011, "downloads": 12, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 13, "cdlc_id": 1013, "artist": "A", "title": "A 13", "album": null, "official": 0, "creator": "c13", "updated": 1700000012, "downloads": 13, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 14, "cdlc_id": 1014, "artist": "A", "title": "A 14", "album": null, "official": 0, "creator": "c14", "updated": 1700000013, "downloads": 14, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 15, "cdlc_id": 1015, "artist": "A", "title": "A 15", "album": null, "official": 0, "creator": "c15", "updated": 1700000014, "downloads": 15, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 16, "cdlc_id": 1016, "artist": "A", "title": "A 16", "album": null, "official": 0, "creator": "c16", "updated": 1700000015, "downloads": 16, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 17, "cdlc_id": 1017, "artist": "A", "title": "A 17", "album": null, "official": 0, "creator": "c17", "updated": 1700000016, "downloads": 17, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 18, "cdlc_id": 1018, "artist": "A", "title": "A 18", "album": null, "official": 0, "creator": "c18", "updated": 1700000017, "downloads": 18, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 19, "cdlc_id": 1019, "artist": "A", "title": "A 19", "album": null, "official": 0, "creator": "c19", "updated": 1700000018, "downloads": 19, "tuning_name": "E STANDARD", "paths_string": "L,R,B"},
+  {"id": 20, "cdlc_id": 1020, "artist": "A", "title": "A 20", "album": null, "official": 0, "creator": "c20", "updated": 1700000019, "downloads": 20, "tuning_name": "E STANDARD", "paths_string": "L,R,B"}
+]

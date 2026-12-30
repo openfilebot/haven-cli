@@ -7,6 +7,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Added
+- **Ignition CDLC catalog plugin** (`haven_cli/plugins/builtin/ignition_catalog/`):
+  built-in RSPlaylist discovery, exact-ID selection, one-song-per-run
+  riffgrep downloads, and native Haven handoff with user-controlled
+  `pipeline_options`. Includes the `haven guitar-feed` maintenance command,
+  persistent hard-stop/resume handling, and a pinned riffgrep build script
+  carrying the browser-fetch metadata fix.
 - **Resumable FBL uploads** (`FBL_RESUMABLE_UPLOAD_IMPLEMENTATION_PLAN.md`):
   oversize (>1 GiB) files no longer restart at leaf 0 on every failure.
   Every committed leaf is persisted immediately in a dedicated SQLite

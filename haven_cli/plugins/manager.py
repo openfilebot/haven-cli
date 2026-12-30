@@ -18,6 +18,7 @@ from haven_cli.plugins.base import (
 # Built-in plugins
 from haven_cli.plugins.builtin import (
     BitTorrentPlugin,
+    IgnitionCatalogPlugin,
     StepManiaPlugin,
     WebVideoPlugin,
     YouTubePlugin,
@@ -400,6 +401,13 @@ class PluginManager:
             logger.debug("Loaded built-in plugin: StepManiaPlugin")
         except Exception as e:
             logger.warning(f"Failed to load StepManiaPlugin: {e}")
+
+        # Register Ignition catalog plugin
+        try:
+            self.register(IgnitionCatalogPlugin)
+            logger.debug("Loaded built-in plugin: IgnitionCatalogPlugin")
+        except Exception as e:
+            logger.warning(f"Failed to load IgnitionCatalogPlugin: {e}")
     
     async def load_builtin_plugins(self) -> Dict[str, bool]:
         """Load and initialize all built-in plugins.

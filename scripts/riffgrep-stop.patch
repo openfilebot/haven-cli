@@ -1,0 +1,66 @@
+diff --git a/internal/ignition/ignition.go b/internal/ignition/ignition.go
+--- a/internal/ignition/ignition.go
++++ b/internal/ignition/ignition.go
+@@ -80,17 +80,34 @@
+ 	jar, _ := cookiejar.New(nil)
+ 	u, _ := url.Parse(Base)
+ 	jar.SetCookies(u, []*http.Cookie{{Name: name, Value: value, Domain: ".customsforge.com", Path: "/", Secure: true}})
+-	return &Client{http: &http.Client{Jar: jar, Timeout: 60 * time.Second}}, nil
++	client := &http.Client{Jar: jar, Timeout: 60 * time.Second}
++	client.CheckRedirect = func(r *http.Request, via []*http.Request) error {
++		if r.URL.Path == "/login" {
++			return ErrLogin
++		}
++		if r.URL.Path == "/firewall/challenge" {
++			return ErrChallenge
++		}
++		return errors.New("Ignition: unexpected redirect")
++	}
++	return &Client{http: client}, nil
+ }
+ 
+ func (c *Client) do(req *http.Request) (*http.Response, error) {
++	if req.URL.Scheme + "://" + req.URL.Host != Base || req.URL.User != nil {
++		return nil, errors.New("Ignition: unexpected origin")
++	}
+ 	req.Header.Set("User-Agent", userAgent)
+ 	for attempt := 0; ; attempt++ {
+ 		resp, err := c.http.Do(req)
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		if (resp.StatusCode == 429 || resp.StatusCode >= 502) && attempt < 4 {
++		if resp.StatusCode == 401 || resp.StatusCode == 403 || resp.StatusCode == 429 {
++			resp.Body.Close()
++			return nil, fmt.Errorf("Ignition: HTTP %d", resp.StatusCode)
++		}
++		if resp.StatusCode >= 502 && attempt < 4 {
+ 			resp.Body.Close()
+ 			wait := time.Duration(1<<attempt) * time.Second
+ 			if s, err := strconv.Atoi(resp.Header.Get("Retry-After")); err == nil {
+@@ -423,9 +440,18 @@
+ 	if err != nil {
+ 		return "", err
+ 	}
++	if req.URL.Scheme + "://" + req.URL.Host != Base || req.URL.User != nil {
++		return "", errors.New("Ignition: unexpected download origin")
++	}
+ 	noFollow := *c.http
+ 	noFollow.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+ 	req.Header.Set("User-Agent", userAgent)
++	req.Header.Set("Sec-Fetch-Site", "same-origin")
++	req.Header.Set("Sec-Fetch-Mode", "navigate")
++	req.Header.Set("Sec-Fetch-Dest", "document")
+ 	resp, err := noFollow.Do(req)
+ 	if err != nil {
+ 		return "", err
+@@ -462,6 +488,9 @@
+ 	req.Header.Set("Accept", "application/json")
+ 	req.Header.Set("X-Requested-With", "XMLHttpRequest")
+ 	req.Header.Set("X-CSRF-TOKEN", csrf)
++	req.Header.Set("Sec-Fetch-Site", "same-origin")
++	req.Header.Set("Sec-Fetch-Mode", "cors")
++	req.Header.Set("Sec-Fetch-Dest", "empty")
+ 	resp, err := c.do(req)
+ 	if err != nil {
+ 		return "", err

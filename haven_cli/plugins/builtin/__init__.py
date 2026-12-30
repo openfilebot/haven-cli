@@ -5,6 +5,7 @@ This module contains the built-in plugin implementations that ship with Haven CL
 
 from haven_cli.plugins.builtin.bittorrent import BitTorrentPlugin
 from haven_cli.plugins.builtin.brightcove import BrightcovePlugin
+from haven_cli.plugins.builtin.ignition_catalog import IgnitionCatalogPlugin
 from haven_cli.plugins.builtin.prowlarr import ProwlarrPlugin
 from haven_cli.plugins.builtin.stepmania import StepManiaPlugin
 from haven_cli.plugins.builtin.webvideo import WebVideoPlugin
@@ -15,6 +16,7 @@ __all__ = [
     "BitTorrentPlugin",
     "WebVideoPlugin",
     "BrightcovePlugin",
+    "IgnitionCatalogPlugin",
     "ProwlarrPlugin",
     "StepManiaPlugin",
 ]

@@ -1,0 +1,32 @@
+<!doctype html>
+<!-- SYNTHETIC parser fixture: fictional artists, songs, pickers, and CDLC IDs. -->
+<html>
+<head><title>Ignition | Rocksmith Championship Week 7</title></head>
+<body>
+  <ol aria-label="Lead path" class="m-0 list-none">
+    <li data-position="0" data-difficulty="3" data-cdlc-id="101">
+      <span class="min-w-0 flex-1 text-sm font-semibold">Beginner</span>
+      <span class="w-12">3*</span>
+      <a href="https://ignition4.customsforge.com/cdlc/101"
+         x-on:click.prevent="show(101)">Example Artist - Synthetic Song One</a>
+      <span class="text-[0.8125rem] text-gray-400">D Standard - picked by test_picker</span>
+      <button x-on:click="download(101)">Download</button>
+    </li>
+    <li data-position="1" data-difficulty="5" data-cdlc-id="102">
+      <span class="min-w-0 flex-1 text-sm font-semibold">Intermediate</span>
+      <span class="w-12">5*</span>
+      <a href="https://ignition4.customsforge.com/cdlc/102"
+         x-on:click.prevent="show(102)">Example Artist Two - Synthetic Song Two</a>
+      <span class="text-[0.8125rem] text-gray-400">E Standard - picked by other_picker</span>
+      <button x-on:click="download(102)">Download</button>
+    </li>
+  </ol>
+  <ol aria-label="Rhythm path" class="m-0 list-none">
+    <li data-position="0" data-difficulty="3" data-cdlc-id="101">
+      <span class="min-w-0 flex-1 text-sm font-semibold">Beginner</span>
+      <a href="https://ignition4.customsforge.com/cdlc/101">Example Artist - Synthetic Song One</a>
+      <span class="text-[0.8125rem] text-gray-400">D Standard - picked by test_picker</span>
+    </li>
+  </ol>
+</body>
+</html>

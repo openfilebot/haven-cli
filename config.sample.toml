@@ -254,6 +254,24 @@ disabled_plugins = []
 #   stepmania_unit=pack
 #   stepmania_seed=12345
 
+# Ignition CDLC catalog plugin (see docs/ignition-catalog.md)
+# [plugins.settings.IgnitionCatalogPlugin]
+# db = "~/haven/ignition/catalog.db"
+# download_dir = "~/haven/downloads/ignition"
+# riffgrep_path = "riffgrep"               # Use the patched build from scripts/
+# search_query = "artist title"            # RSPlaylist discovery query
+# cdlc_id = 12345                          # Optional exact Ignition ID
+# download_enabled = true                  # false = metadata only
+# max_sources_per_run = 1                  # Keep one song per job
+# daily_limit = 5
+# platform = "pc"                          # "pc" or "mac"
+# cookie_env = "HAVEN_IGNITION_REMEMBER_COOKIE"
+# pipeline_options = { vlm_enabled = false }  # User-controlled Haven pipeline
+#
+# Job options (haven jobs create --option):
+#   after_id=0
+#   limit=100
+
 # ============================================================================
 # JavaScript Runtime Configuration
 # ============================================================================

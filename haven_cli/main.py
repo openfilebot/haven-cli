@@ -10,8 +10,9 @@ from rich.console import Console
 
 from haven_cli import __app_name__, __version__
 from haven_cli.cli import config, dataset, download, entity, epoch, jobs, plugins, prowlarr, run, upload
-from haven_cli.cli.repin import repin_command
 from haven_cli.cli.exit_codes import ExitCode
+from haven_cli.cli.guitar_feed import guitar_feed_command
+from haven_cli.cli.repin import repin_command
 
 # Create the main Typer app
 app = typer.Typer(
@@ -37,6 +38,16 @@ app.add_typer(config.app, name="config")
 app.add_typer(dataset.app, name="dataset")
 # `haven repin <target>` (plan item 11) — a single command, not a group.
 app.command(name="repin")(repin_command)
+# `haven guitar-feed <maintenance command>` delegates to the plugin's
+# argparse parser. Unknown options and extra arguments must reach it intact.
+app.command(
+    name="guitar-feed",
+    context_settings={
+        "allow_extra_args": True,
+        "ignore_unknown_options": True,
+        "help_option_names": [],
+    },
+)(guitar_feed_command)
 # Sprint 4 v3 diagnostic — only haven-cli code path that calls
 # the canister's ``getCurrentEpoch`` query (see haven_cli/cli/epoch.py).
 app.add_typer(epoch.app, name="epoch")

@@ -1,0 +1,22 @@
+[
+  {
+    "id": 9001,
+    "cdlc_id": 101,
+    "artist": "Example Artist",
+    "artist_id": 1,
+    "title": "Synthetic Song One",
+    "album": "Synthetic Album",
+    "tuning": 64,
+    "parts": null,
+    "dd": false,
+    "official": 0,
+    "creator": "test_charter",
+    "estimated_length": 0,
+    "trr_url": null,
+    "updated": 1700000000,
+    "downloads": 42,
+    "tuning_name": "D STANDARD",
+    "paths": 15,
+    "paths_string": "L,R,B,V"
+  }
+]

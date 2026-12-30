@@ -127,6 +127,7 @@ pip install -e ".[dev]"
 | `haven plugins list` | List available plugins |
 | `haven plugins enable <name>` | Enable a plugin |
 | `haven plugins test <name>` | Test a plugin |
+| `haven guitar-feed <command>` | Ignition CDLC feed maintenance |
 | `haven run` | Start the daemon |
 | `haven run status` | Check daemon status |
 | `haven run stop` | Stop the daemon |
